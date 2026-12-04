@@ -58,6 +58,8 @@ pub struct Kit {
     force_play: bool,
     /// Frames since start (MIDI out timing).
     frames: u64,
+    /// Absolute position in steps while following a host (to spot jumps and loops).
+    host_steps: f64,
     #[cfg(feature = "standalone")]
     note_off_at: [u64; PADS],
 }
@@ -99,6 +101,7 @@ impl Kit {
             rng: 0x2545_F491,
             force_play,
             frames: 0,
+            host_steps: 0.0,
             #[cfg(feature = "standalone")]
             note_off_at: [0; PADS],
         })
@@ -242,6 +245,36 @@ impl Kit {
         self.skip = [None; PADS];
     }
 
+    /// Start mid-song at absolute step `steps` (host transport): pick the bar,
+    /// the chain position and each track's position.
+    fn start_at(&mut self, steps: f64) {
+        self.start();
+        let steps = steps.max(0.0);
+        let first = self.pattern;
+        let bar = self.shared.pattern_len(first) as f64;
+        let bars_done = (steps / bar).floor();
+        if on(&self.params.song) {
+            self.chain_pos = bars_done as usize % self.shared.chain_count();
+            self.pattern = self.shared.chain_at(self.chain_pos);
+        }
+        let bar = self.shared.pattern_len(self.pattern);
+        self.phase = steps - bars_done * bar as f64;
+        match (0..bar).find(|&k| self.step_time(k) >= self.phase - 1e-9) {
+            Some(k) => self.next_global = k,
+            None => {
+                // past the last step of this bar: wait for the next one
+                self.next_global = 0;
+                self.phase -= bar as f64;
+                self.next_bar();
+            }
+        }
+        let done = bars_done as usize * bar + self.next_global;
+        for pad in 0..PADS {
+            self.track_pos[pad] = done % self.shared.track_len(self.pattern, pad);
+        }
+        self.host_steps = steps;
+    }
+
     fn fire_global(&mut self, g: usize) {
         let fill = on(&self.params.fill);
         for pad in 0..PADS {
@@ -321,6 +354,7 @@ impl Kit {
                 break;
             }
         }
+        self.host_steps += steps_per_sample;
         for pad in 0..PADS {
             let r = self.ratchets[pad];
             if r.left > 0 && self.phase >= r.at {
@@ -363,8 +397,24 @@ impl AudioProcessor for Kit {
         let frames = buffer.frames();
         buffer.clear();
 
-        // transport edge
-        let want = self.force_play || on(&self.params.play);
+        let spb = SCALE_STEPS_PER_BEAT[idx(&self.params.scale).min(SCALES.len() - 1)];
+        // a plugin host's transport, when it is playing, drives play, tempo and position
+        let host = self.shared.host_clock.load(std::sync::atomic::Ordering::Relaxed) && context.transport.playing;
+        let bpm = if host {
+            context.transport.tempo.clamp(20.0, 400.0)
+        } else {
+            self.params.bpm.get().clamp(20.0, 400.0) as f64
+        };
+        self.shared.set_host_tempo(if host { bpm as f32 } else { 0.0 });
+        let steps_per_sample = bpm / 60.0 * spb / self.sr as f64;
+        let want = host || self.force_play || on(&self.params.play);
+        if host {
+            let at = context.transport.sample_position as f64 / self.sr as f64 * bpm / 60.0 * spb;
+            // (re)align on start and whenever the host jumps or loops
+            if !self.playing || (at - self.host_steps).abs() > 0.5 {
+                self.start_at(at);
+            }
+        }
         if want && !self.playing {
             self.start();
         } else if !want && self.playing {
@@ -374,10 +424,6 @@ impl AudioProcessor for Kit {
                 self.shared.set_track_step(p, -1);
             }
         }
-        let bpm = self.params.bpm.get().clamp(20.0, 400.0) as f64;
-        let spb = SCALE_STEPS_PER_BEAT[idx(&self.params.scale).min(SCALES.len() - 1)];
-        let steps_per_sample = bpm / 60.0 * spb / self.sr as f64;
-
         // mixer targets, insert settings
         let any_solo = self.params.pads.iter().any(|v| on(&v.solo));
         for i in 0..PADS {
@@ -576,6 +622,21 @@ mod tests {
         k.next_bar();
         k.next_bar();
         assert_eq!(k.pattern, 2);
+    }
+
+    #[test]
+    fn host_position_picks_bar_chain_and_step() {
+        let params = Arc::new(Params::new().unwrap());
+        let shared = Arc::new(Shared::default());
+        shared.set_chain(&[0, 1]);
+        shared.set_track_len(1, 2, 3);
+        let _ = params.song.set(1.0);
+        let mut k = Kit::new(params.clone(), shared.clone(), false).unwrap();
+        k.start_at(16.0 + 5.2); // second bar, just after step 5
+        assert_eq!(k.chain_pos, 1);
+        assert_eq!(k.pattern, 1);
+        assert_eq!(k.next_global, 6);
+        assert_eq!(k.track_pos[2], (16 + 6) % 3);
     }
 
     #[test]

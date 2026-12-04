@@ -1,11 +1,9 @@
 //! App settings that outlive a session: MIDI learn mappings, MIDI ports and
 //! clock sync. Stored in `~/.drumforge/settings.json`.
 
-use crate::audio::Audio;
 use crate::dsp::shared::Shared;
 use crate::params::Params;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::Ordering;
 
 #[derive(Default, Serialize, Deserialize, Clone, PartialEq)]
 pub struct Settings {
@@ -42,14 +40,20 @@ impl Settings {
         }
     }
 
-    /// Restore mappings and clock sync. (Ports are reconnected by the app.)
-    pub fn apply(&self, params: &Params, shared: &Shared, audio: &Audio) {
+    /// Load, change and save (several parts of the app share the file).
+    pub fn update(f: impl FnOnce(&mut Self)) {
+        let mut s = Self::load();
+        f(&mut s);
+        s.save();
+    }
+
+    /// Restore the MIDI learn mappings.
+    pub fn apply_map(&self, params: &Params, shared: &Shared) {
         for (cc, id) in &self.midi_map {
             if let Some(i) = params.find(id).and_then(|p| params.index_of(p)) {
                 shared.map_cc(*cc, Some(i));
             }
         }
-        audio.clock_sync.store(self.clock_sync, Ordering::Relaxed);
     }
 
     /// Save if the learned mappings changed.
@@ -60,8 +64,8 @@ impl Settings {
             .filter_map(|(cc, i)| params.all.get(i).map(|p| (cc, p.info().id.to_string())))
             .collect();
         if now != self.midi_map {
-            self.midi_map = now;
-            self.save();
+            self.midi_map = now.clone();
+            Self::update(|s| s.midi_map = now);
         }
     }
 }

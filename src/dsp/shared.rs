@@ -6,7 +6,7 @@
 
 use super::pad::{Locks, Sample};
 use crate::params::*;
-use std::sync::atomic::{AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// Step condition: play only while FILL is held.
@@ -93,6 +93,13 @@ pub struct Shared {
     learned: AtomicI32,
     #[cfg(feature = "standalone")]
     pub midi_out: Mutex<Option<MidiOut>>,
+    // --- plugin: follow the host's transport
+    /// Set by the plugin: play, tempo and position follow the host when it plays.
+    pub host_clock: AtomicBool,
+    /// Tempo the sequencer is following from the host (0 = not following).
+    host_tempo: AtomicU32,
+    // --- names (shared so a plugin can save them with its state)
+    names: Mutex<(u32, Vec<String>, String)>,
 }
 
 fn max_into(a: &AtomicU32, v: f32) {
@@ -129,6 +136,9 @@ impl Default for Shared {
             learned: AtomicI32::new(-1),
             #[cfg(feature = "standalone")]
             midi_out: Mutex::new(None),
+            host_clock: AtomicBool::new(false),
+            host_tempo: AtomicU32::new(0),
+            names: Mutex::new((0, vec![], String::new())),
         }
     }
 }
@@ -366,6 +376,33 @@ impl Shared {
     }
     pub fn sample(&self, pad: usize) -> Option<Arc<Sample>> {
         self.samples[pad].lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    // ---------------------------------------------------------- host tempo
+    pub(crate) fn set_host_tempo(&self, bpm: f32) {
+        self.host_tempo.store(bpm.to_bits(), Relaxed);
+    }
+    /// The host tempo being followed, if the sequencer is following a host right now.
+    pub fn host_tempo(&self) -> Option<f32> {
+        let t = f32::from_bits(self.host_tempo.load(Relaxed));
+        (t > 0.0).then_some(t)
+    }
+
+    // --------------------------------------------------------------- names
+    /// Pad names and kit name, with a version that changes on every set.
+    pub fn names(&self) -> (u32, Vec<String>, String) {
+        self.names.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub fn names_version(&self) -> u32 {
+        self.names.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+    pub fn set_names(&self, pads: &[String], kit: &str) {
+        let mut g = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        if g.1 != pads || g.2 != kit {
+            g.0 = g.0.wrapping_add(1);
+            g.1 = pads.to_vec();
+            g.2 = kit.to_string();
+        }
     }
 
     // ------------------------------------------------------------ MIDI learn

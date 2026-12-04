@@ -12,5 +12,5 @@ pub mod dsp;
 pub mod kits;
 pub mod params;
 pub mod render;
-#[cfg(feature = "standalone")]
+#[cfg(feature = "gui")]
 pub mod ui;

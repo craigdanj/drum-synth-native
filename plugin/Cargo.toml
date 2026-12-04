@@ -1,0 +1,32 @@
+[package]
+name = "drumforge-clap"
+version = "0.1.0"
+edition = "2024"
+description = "Drumforge as a CLAP instrument plugin"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+drumforge = { path = "..", default-features = false, features = ["gui"] }
+soniclaw = { path = "../../Soniclaw/crates/soniclaw" }
+crug = { path = "../../crug" }
+clap-sys = "=0.5.0"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+rtrb = "=0.3.5"
+# editor window (see src/editor: a port of egui-baseview to egui 0.38)
+egui = { version = "0.38", default-features = false, features = ["bytemuck", "default_fonts"] }
+egui_glow = { version = "0.38", features = ["x11"] }
+baseview = { version = "0.4.2", features = ["opengl"] }
+raw-window-handle = "0.6"
+keyboard-types = { version = "0.8.3", default-features = false }
+copypasta = { version = "0.10", default-features = false, features = ["x11"] }
+open = "5.4.1"
+thiserror = "2"
+log = "0.4"
+
+[dev-dependencies]
+x11rb = "0.13"

@@ -61,6 +61,24 @@ Each pad is built from up to three sources and then shaped by a processing chain
 
 ![Mixer page](docs/mixer.png)
 
+## CLAP plugin
+
+`plugin/` builds Drumforge as a **CLAP instrument** with the same engine and interface. Its differences from the desktop app:
+
+- **Transport.** While the host plays, the sequencer follows the host's tempo and song position, including jumps and loops. When the host is stopped, the editor's play button previews patterns at the kit's own tempo.
+- **Notes and MIDI.** Host notes (GM drum map) hit the pads. MIDI CCs drive knobs mapped with MIDI learn.
+- **Automation.** All 470 parameters can be automated and have readable names ("Pad 1 Layer A Tune", "Delay Feedback").
+- **Saved state.** The project saves the whole kit: sounds, mixer, effects, patterns A–D, the chain, pad names and sample paths.
+- **No device settings.** Audio and MIDI ports belong to the host, and the plugin has no MIDI output. The settings window offers interface sizes instead.
+
+```sh
+./plugin/bundle.sh                 # build + install (~/Library/Audio/Plug-Ins/CLAP or ~/.clap)
+cargo test --release -p drumforge-clap                         # drives the plugin through the CLAP ABI
+cargo run --release -p drumforge-clap --example host_check -- --gui shot.png   # + opens the editor (X11)
+```
+
+![The editor inside a CLAP host](docs/plugin.png)
+
 ## Layout
 
 ```
@@ -102,7 +120,8 @@ Other flags: `--no-audio`, `--pad N`, `--view mixer|layer-b|env|filter|sample|in
 | `src/kits.rs` | Kits, the sound library, factory content and loading of version-1 kits |
 | `src/render.rs` | Offline hits, loops and stems to WAV, and patterns to MIDI files |
 | `src/audio.rs` | Device output, MIDI in (with clock), MIDI out, preview fallback |
-| `src/ui/` | The crug interface: `voice.rs`, `seq.rs`, `mixer.rs`, `controls.rs` (MIDI-learnable knobs) and `settings.rs` |
+| `src/ui/` | The crug interface: `voice.rs`, `seq.rs`, `mixer.rs`, `controls.rs` (MIDI-learnable knobs) and `settings.rs`. A small `Host` trait lets the same interface run in the app (`standalone.rs`) and in the plugin |
+| `plugin/` | The CLAP plugin: `lib.rs` (the ABI: params, state, ports, processing), `gui.rs` (the editor in the host's window), `editor/` (egui-on-baseview glue, ported from egui-baseview) and `examples/host_check.rs` (a test host) |
 
 The audio thread never allocates, locks or frees. Samples swap through a `try_lock`, and replaced samples are kept alive on the UI side so a hit that is still playing never frees memory.
 

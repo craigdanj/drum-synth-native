@@ -8,10 +8,10 @@ pub mod controls;
 pub mod mixer;
 pub mod seq;
 pub mod settings;
+#[cfg(feature = "standalone")]
 pub mod standalone;
 pub mod voice;
 
-use crate::audio::Audio;
 use crate::dsp::pad::Sample;
 use crate::dsp::shared::{Shared, Song};
 use crate::kits::{self, Kit, Sound};
@@ -56,6 +56,28 @@ pub fn install_theme(ctx: &egui::Context) {
     crug::set_theme(ctx, theme);
 }
 
+/// What the interface needs from whatever runs the engine: the desktop app's
+/// audio devices, or a plugin host.
+pub trait Host {
+    /// Hit a pad (velocity 0..1) through the audio thread's event queue.
+    fn hit(&mut self, pad: usize, velocity: f32);
+    fn panic(&mut self);
+    /// One line for the status bar.
+    fn status(&self) -> String;
+    /// Device / port settings at the top of the settings window. Returns a message to show.
+    fn settings_ui(&mut self, _ui: &mut Ui) -> Option<String> {
+        None
+    }
+    /// Following external MIDI clock.
+    fn clock_sync(&self) -> bool {
+        false
+    }
+    /// Running inside a plugin host (its transport drives the sequencer while it plays).
+    fn is_plugin(&self) -> bool {
+        false
+    }
+}
+
 /// Everything undo/redo restores.
 #[derive(Clone, PartialEq)]
 struct State {
@@ -85,13 +107,14 @@ struct Morph {
 pub struct App {
     pub params: Arc<Params>,
     pub shared: Arc<Shared>,
-    pub audio: Audio,
+    pub host: Box<dyn Host>,
     ctx: Option<egui::Context>,
-    devices: Vec<String>,
-    midi_ports: Vec<String>,
-    midi_out_ports: Vec<String>,
     kits: Vec<Kit>,
     kit: usize,
+    /// Name shown in the kit bar (a factory/user kit, or what a plugin state restored).
+    kit_label: String,
+    /// Version of the shared names last seen.
+    names_seen: u32,
     sounds: Vec<Sound>,
     sound_filter: String,
     pub pad_names: Vec<String>,
@@ -127,30 +150,40 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(params: Arc<Params>, shared: Arc<Shared>, audio: Audio, kit: Option<&str>) -> Self {
+    /// `kit`: a kit to load by name. With `None` the current state is kept (a plugin
+    /// restoring its saved state) unless it is empty, in which case the first kit loads.
+    pub fn new(params: Arc<Params>, shared: Arc<Shared>, host: Box<dyn Host>, kit: Option<&str>) -> Self {
         let mut kits = kits::factory();
         kits.extend(kits::load_user(&kits::user_dir()));
+        let (_, names, label) = shared.names();
+        let keep = kit.is_none() && names.len() == PADS;
         let kit_i = kit
             .and_then(|n| kits.iter().position(|k| k.name.eq_ignore_ascii_case(n)))
+            .or_else(|| kits.iter().position(|k| k.name == label))
             .unwrap_or(0);
-        let applied = kits::apply(&params, &shared, &kits[kit_i]);
+        let (pad_names, kit_label, replaced) = if keep {
+            (names, label, vec![])
+        } else {
+            let a = kits::apply(&params, &shared, &kits[kit_i]);
+            (a.names, kits[kit_i].name.clone(), a.replaced)
+        };
+        shared.set_names(&pad_names, &kit_label);
         let mut sounds = kits::factory_sounds();
         sounds.extend(kits::load_sounds());
         let settings = settings::Settings::load();
-        settings.apply(&params, &shared, &audio);
+        settings.apply_map(&params, &shared);
         Self {
+            names_seen: shared.names_version(),
             params,
             shared,
-            audio,
+            host,
             ctx: None,
-            devices: Audio::output_devices(),
-            midi_ports: Audio::midi_ports(),
-            midi_out_ports: Audio::midi_out_ports(),
             kits,
             kit: kit_i,
+            kit_label,
             sounds,
             sound_filter: String::new(),
-            pad_names: applied.names,
+            pad_names,
             selected: 0,
             page: 0,
             view: 0,
@@ -171,7 +204,7 @@ impl App {
             undo: vec![],
             redo: vec![],
             current: None,
-            graveyard: applied.replaced,
+            graveyard: replaced,
             settings,
             fill_held: false,
             message: String::new(),
@@ -191,16 +224,6 @@ impl App {
         x ^= x << 5;
         self.rng = x;
         x as f32 / u32::MAX as f32
-    }
-
-    pub fn settings_midi_in(&self) -> Option<usize> {
-        let n = self.settings.midi_in.as_ref()?;
-        self.midi_ports.iter().position(|p| p == n)
-    }
-
-    pub fn settings_midi_out(&self) -> Option<usize> {
-        let n = self.settings.midi_out.as_ref()?;
-        self.midi_out_ports.iter().position(|p| p == n)
     }
 
     /// Jump to a page or editor tab by name (start-up option).
@@ -224,7 +247,7 @@ impl App {
     }
 
     pub fn hit(&mut self, ctx: &egui::Context, pad: usize, velocity: f32) {
-        self.audio.hit(pad, velocity);
+        self.host.hit(pad, velocity);
         if pad == self.selected {
             self.hit_at = Some(ctx.input(|i| i.time));
         }
@@ -232,11 +255,12 @@ impl App {
 
     fn load_kit(&mut self, i: usize) {
         if let Some(k) = self.kits.get(i) {
-            self.audio.panic();
+            self.host.panic();
             let a = kits::apply(&self.params, &self.shared, k);
             self.graveyard.extend(a.replaced);
             self.pad_names = a.names;
             self.kit = i;
+            self.kit_label = k.name.clone();
             self.morph = None;
             self.message = if a.missing.is_empty() {
                 format!("Loaded {}", k.name)
@@ -411,7 +435,11 @@ impl App {
     }
 
     fn kit_name(&self) -> String {
-        self.kits.get(self.kit).map(|k| k.name.clone()).unwrap_or_else(|| "Drumforge".into())
+        if self.kit_label.is_empty() {
+            "Drumforge".into()
+        } else {
+            self.kit_label.clone()
+        }
     }
 
     fn export_all_pads(&mut self) {
@@ -549,17 +577,23 @@ impl App {
             }
             fill_r.on_hover_text("Hold (or hold F): plays FILL steps, mutes !FILL steps");
             ui.add_space(8.0);
-            let mut t = self.params.bpm.get();
-            if ui
-                .add(NumberBox::new(&mut t, 40.0..=240.0).decimals(1).unit("BPM").width(92.0))
-                .on_hover_text(if self.audio.clock_sync.load(std::sync::atomic::Ordering::Relaxed) {
-                    "Following MIDI clock"
-                } else {
-                    "Drag or double-click to type"
-                })
-                .changed()
-            {
-                let _ = self.params.bpm.set(t.clamp(40.0, 240.0));
+            if let Some(host_bpm) = self.shared.host_tempo() {
+                let mut t = host_bpm;
+                ui.add_enabled(false, NumberBox::new(&mut t, 20.0..=400.0).decimals(1).unit("BPM").width(92.0))
+                    .on_disabled_hover_text("Following the host's tempo and transport");
+            } else {
+                let mut t = self.params.bpm.get();
+                if ui
+                    .add(NumberBox::new(&mut t, 40.0..=240.0).decimals(1).unit("BPM").width(92.0))
+                    .on_hover_text(if self.host.clock_sync() {
+                        "Following MIDI clock"
+                    } else {
+                        "Drag or double-click to type"
+                    })
+                    .changed()
+                {
+                    let _ = self.params.bpm.set(t.clamp(40.0, 240.0));
+                }
             }
             let (params, shared) = (self.params.clone(), self.shared.clone());
             let ctl = controls::Ctl { params: &params, shared: &shared };
@@ -568,7 +602,7 @@ impl App {
             ui.add_space(8.0);
 
             // kit
-            let name = self.kits.get(self.kit).map(|k| k.name.clone()).unwrap_or_default();
+            let name = self.kit_label.clone();
             match PresetBar::new(&name).width(200.0).show(ui) {
                 Some(PresetAction::Next) => self.load_kit((self.kit + 1) % self.kits.len()),
                 Some(PresetAction::Previous) => self.load_kit((self.kit + self.kits.len() - 1) % self.kits.len()),
@@ -588,7 +622,7 @@ impl App {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if ui.add(IconButton::new(Icon::Gear).ghost().diameter(30.0).tooltip("Audio & MIDI settings")).clicked() {
+                if ui.add(IconButton::new(Icon::Gear).ghost().diameter(30.0).tooltip("Settings and MIDI learn")).clicked() {
                     self.windows.settings = !self.windows.settings;
                 }
                 ui.allocate_ui_with_layout(Vec2::new(70.0, 30.0), Layout::top_down(Align::Min), |ui| {
@@ -643,7 +677,7 @@ impl App {
     fn windows(&mut self, ctx: &egui::Context) {
         let mut w = std::mem::take(&mut self.windows);
         if w.settings {
-            egui::Window::new("Audio & MIDI").open(&mut w.settings).resizable(false).collapsible(false).show(ctx, |ui| self.settings_ui(ui));
+            egui::Window::new("Settings").open(&mut w.settings).resizable(false).collapsible(false).show(ctx, |ui| self.settings_ui(ui));
         }
         if w.save_kit {
             let mut save = false;
@@ -659,6 +693,7 @@ impl App {
                     Ok(path) => {
                         self.message = format!("Saved {}", path.display());
                         self.kits.retain(|x| !(x.category == "User" && x.name == k.name));
+                        self.kit_label = k.name.clone();
                         self.kits.push(k);
                         self.kit = self.kits.len() - 1;
                     }
@@ -848,74 +883,9 @@ impl App {
     }
 
     fn settings_ui(&mut self, ui: &mut Ui) {
-        ui.label(egui::RichText::new(&self.audio.status).weak());
-        ui.add_space(6.0);
-        let current = self.audio.device.and_then(|i| self.devices.get(i).cloned()).unwrap_or_else(|| "System default".into());
-        let mut pick: Option<Option<usize>> = None;
-        egui::ComboBox::from_label("Output").selected_text(current).width(260.0).show_ui(ui, |ui| {
-            if ui.selectable_label(self.audio.device.is_none(), "System default").clicked() {
-                pick = Some(None);
-            }
-            for (i, d) in self.devices.iter().enumerate() {
-                if ui.selectable_label(self.audio.device == Some(i), d).clicked() {
-                    pick = Some(Some(i));
-                }
-            }
-        });
-        if let Some(d) = pick {
-            self.audio.start(d, true);
+        if let Some(m) = self.host.settings_ui(ui) {
+            self.message = m;
         }
-        let port_combo = |ui: &mut Ui, label: &str, ports: &[String], cur: Option<usize>| -> Option<Option<usize>> {
-            let mut pick = None;
-            let name = cur.and_then(|i| ports.get(i).cloned()).unwrap_or_else(|| "None".into());
-            egui::ComboBox::from_label(label).selected_text(name).width(260.0).show_ui(ui, |ui| {
-                if ui.selectable_label(cur.is_none(), "None").clicked() {
-                    pick = Some(None);
-                }
-                for (i, d) in ports.iter().enumerate() {
-                    if ui.selectable_label(cur == Some(i), d).clicked() {
-                        pick = Some(Some(i));
-                    }
-                }
-            });
-            pick
-        };
-        if let Some(m) = port_combo(ui, "MIDI input", &self.midi_ports, self.audio.midi_port) {
-            self.message = match self.audio.connect_midi(m) {
-                Ok(()) => "MIDI input connected".into(),
-                Err(e) => format!("MIDI: {e}"),
-            };
-            self.settings.midi_in = m.and_then(|i| self.midi_ports.get(i).cloned());
-            self.settings.save();
-        }
-        if let Some(m) = port_combo(ui, "MIDI output", &self.midi_out_ports, self.audio.midi_out_port) {
-            self.message = match self.audio.connect_midi_out(m) {
-                Ok(()) => "MIDI output connected".into(),
-                Err(e) => format!("MIDI out: {e}"),
-            };
-            self.settings.midi_out = m.and_then(|i| self.midi_out_ports.get(i).cloned());
-            self.settings.save();
-        }
-        let mut sync = self.audio.clock_sync.load(std::sync::atomic::Ordering::Relaxed);
-        if ui.checkbox(&mut sync, "Follow MIDI clock (tempo, start, stop)").changed() {
-            self.audio.clock_sync.store(sync, std::sync::atomic::Ordering::Relaxed);
-            self.settings.clock_sync = sync;
-            self.settings.save();
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui.button("Restart audio").clicked() {
-                self.audio.start(self.audio.device, true);
-            }
-            if ui.button("Refresh devices").clicked() {
-                self.devices = Audio::output_devices();
-                self.midi_ports = Audio::midi_ports();
-                self.midi_out_ports = Audio::midi_out_ports();
-            }
-            if ui.button("Panic").clicked() {
-                self.audio.panic();
-            }
-        });
         ui.separator();
         ui.label(egui::RichText::new("MIDI LEARN").small().color(PAD_COLORS[0]));
         ui.label(egui::RichText::new("Right-click any knob → MIDI learn, then move a control.").weak().small());
@@ -937,7 +907,7 @@ impl App {
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
-                "Pads answer GM drum notes 36 38 39 42 46 45 50 56 (any channel); MIDI out sends the sequencer on channel 10.\n\
+                "Pads answer GM drum notes 36 38 39 42 46 45 50 56 (any channel).\n\
                  Keys: 1–8 pads · Space play · R record · hold F fill · Tab page · Ctrl/Cmd+Z undo",
             )
             .weak(),
@@ -949,6 +919,15 @@ impl App {
         let ctx = root.ctx().clone();
         self.ctx = Some(ctx.clone());
         self.frame += 1;
+        // names restored by someone else (a plugin state load)
+        if self.shared.names_version() != self.names_seen {
+            let (v, names, label) = self.shared.names();
+            if names.len() == PADS {
+                self.pad_names = names;
+                self.kit_label = label;
+            }
+            self.names_seen = v;
+        }
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
         self.fill_held = false; // momentary: set again below while held
         self.update_meters(dt);
@@ -986,7 +965,7 @@ impl App {
                     let status = if self.shared.learning().is_some() {
                         "MIDI learn: move a control on your MIDI device…".to_string()
                     } else if self.message.is_empty() {
-                        self.audio.status.clone()
+                        self.host.status()
                     } else {
                         self.message.clone()
                     };
@@ -994,6 +973,8 @@ impl App {
                 });
             });
         self.windows(&ctx);
+        self.shared.set_names(&self.pad_names, &self.kit_label);
+        self.names_seen = self.shared.names_version();
         let _ = self.params.fill.set(self.fill_held as u8 as f32);
         self.track_undo(&ctx);
         if self.frame.is_multiple_of(60) {
