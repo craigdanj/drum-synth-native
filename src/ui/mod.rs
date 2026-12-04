@@ -1,14 +1,20 @@
 //! Drumforge's interface, built with crug on egui.
 //!
-//! Layout: top bar (kit, transport, master) · voice editor + pads ·
-//! sequencer with per-pad mixer + bus effects.
+//! Two pages under one top bar:
+//! * **PATTERN** — voice editor and pads, then the sequencer with the song chain.
+//! * **MIXER** — channel strips, returns, sidechain, bus and master.
 
+pub mod controls;
+pub mod mixer;
+pub mod seq;
+pub mod settings;
 pub mod standalone;
+pub mod voice;
 
 use crate::audio::Audio;
-use crate::dsp::shared::Shared;
-use crate::dsp::voice::{render_hit, Settings};
-use crate::kits::{self, Kit};
+use crate::dsp::pad::Sample;
+use crate::dsp::shared::{Shared, Song};
+use crate::kits::{self, Kit, Sound};
 use crate::params::*;
 use crate::render;
 use crug::prelude::*;
@@ -30,9 +36,7 @@ pub const PAD_COLORS: [Color32; PADS] = [
     Color32::from_rgb(120, 220, 140),
     Color32::from_rgb(230, 230, 120),
 ];
-/// Sequencer row pitch (cell height + the widget's 4 pt gap).
-const ROW_PITCH: f32 = 34.0;
-const FX_COL: Color32 = Color32::from_rgb(110, 150, 255);
+pub const FX_COL: Color32 = Color32::from_rgb(110, 150, 255);
 
 /// Keys 1–8 hit the pads.
 const PAD_KEYS: [Key; PADS] = [
@@ -52,34 +56,71 @@ pub fn install_theme(ctx: &egui::Context) {
     crug::set_theme(ctx, theme);
 }
 
-/// The rendered one-shot shown in the voice editor, re-rendered when its sound changes.
-struct Preview {
-    key: Option<(usize, Settings)>,
-    samples: Vec<f32>,
-    secs: f32,
+/// Everything undo/redo restores.
+#[derive(Clone, PartialEq)]
+struct State {
+    values: Vec<f32>,
+    song: Song,
+    names: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct Windows {
+    pub settings: bool,
+    pub save_kit: bool,
+    pub kits: bool,
+    pub library: bool,
+    pub save_sound: bool,
+    pub export: bool,
+    pub morph: bool,
+}
+
+struct Morph {
+    target: usize,
+    from: Vec<f32>,
+    to: Vec<f32>,
+    amount: f32,
 }
 
 pub struct App {
     pub params: Arc<Params>,
     pub shared: Arc<Shared>,
     pub audio: Audio,
+    ctx: Option<egui::Context>,
     devices: Vec<String>,
     midi_ports: Vec<String>,
+    midi_out_ports: Vec<String>,
     kits: Vec<Kit>,
     kit: usize,
+    sounds: Vec<Sound>,
+    sound_filter: String,
     pub pad_names: Vec<String>,
     pub selected: usize,
+    pub page: usize,
+    view: usize,
+    voice_tab: usize,
+    seq_mode: usize,
+    clip: Option<seq::Clip>,
     lit: [f32; PADS],
-    rows: Vec<Vec<f32>>,
-    preview: Preview,
+    preview: voice::Preview,
     /// When the selected pad was last hit (for the waveform playhead).
     hit_at: Option<f64>,
     peak: [f32; 2],
     hold: [f32; 2],
-    show_settings: bool,
-    show_save: bool,
-    show_browser: bool,
+    strip_levels: [[f32; 2]; PADS],
+    duck: f32,
+    pub windows: Windows,
     save_name: String,
+    export_bars: f32,
+    morph: Option<Morph>,
+    undo: Vec<State>,
+    redo: Vec<State>,
+    current: Option<State>,
+    /// Replaced samples, kept alive so the audio thread never frees one.
+    graveyard: Vec<Arc<Sample>>,
+    settings: settings::Settings,
+    /// FILL held this frame (key or button).
+    fill_held: bool,
     pub message: String,
     pub frame: u64,
     rng: u32,
@@ -92,31 +133,47 @@ impl App {
         let kit_i = kit
             .and_then(|n| kits.iter().position(|k| k.name.eq_ignore_ascii_case(n)))
             .unwrap_or(0);
-        let pad_names = kits::apply(&params, &shared, &kits[kit_i]);
+        let applied = kits::apply(&params, &shared, &kits[kit_i]);
+        let mut sounds = kits::factory_sounds();
+        sounds.extend(kits::load_sounds());
+        let settings = settings::Settings::load();
+        settings.apply(&params, &shared, &audio);
         Self {
             params,
             shared,
             audio,
+            ctx: None,
             devices: Audio::output_devices(),
             midi_ports: Audio::midi_ports(),
+            midi_out_ports: Audio::midi_out_ports(),
             kits,
             kit: kit_i,
-            pad_names,
+            sounds,
+            sound_filter: String::new(),
+            pad_names: applied.names,
             selected: 0,
+            page: 0,
+            view: 0,
+            voice_tab: 0,
+            seq_mode: 0,
+            clip: None,
             lit: [0.0; PADS],
-            rows: vec![vec![0.0; STEPS]; PADS],
-            preview: Preview {
-                key: None,
-                samples: vec![],
-                secs: 0.0,
-            },
+            preview: voice::Preview::default(),
             hit_at: None,
             peak: [0.0; 2],
             hold: [0.0; 2],
-            show_settings: false,
-            show_save: false,
-            show_browser: false,
+            strip_levels: [[0.0; 2]; PADS],
+            duck: 0.0,
+            windows: Windows::default(),
             save_name: String::new(),
+            export_bars: 4.0,
+            morph: None,
+            undo: vec![],
+            redo: vec![],
+            current: None,
+            graveyard: applied.replaced,
+            settings,
+            fill_held: false,
             message: String::new(),
             frame: 0,
             rng: 0x2545_F491
@@ -136,6 +193,36 @@ impl App {
         x as f32 / u32::MAX as f32
     }
 
+    pub fn settings_midi_in(&self) -> Option<usize> {
+        let n = self.settings.midi_in.as_ref()?;
+        self.midi_ports.iter().position(|p| p == n)
+    }
+
+    pub fn settings_midi_out(&self) -> Option<usize> {
+        let n = self.settings.midi_out.as_ref()?;
+        self.midi_out_ports.iter().position(|p| p == n)
+    }
+
+    /// Jump to a page or editor tab by name (start-up option).
+    pub fn set_view(&mut self, v: &str) {
+        match v {
+            "mixer" => self.view = 1,
+            "layer-b" => self.voice_tab = 1,
+            "env" => self.voice_tab = 2,
+            "filter" => self.voice_tab = 3,
+            "sample" => self.voice_tab = 4,
+            "inserts" => self.voice_tab = 5,
+            "chance" => self.seq_mode = 1,
+            "ratchet" => self.seq_mode = 2,
+            "locks" => self.seq_mode = 3,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn retire(&mut self, s: Option<Arc<Sample>>) {
+        self.graveyard.extend(s);
+    }
+
     pub fn hit(&mut self, ctx: &egui::Context, pad: usize, velocity: f32) {
         self.audio.hit(pad, velocity);
         if pad == self.selected {
@@ -146,9 +233,16 @@ impl App {
     fn load_kit(&mut self, i: usize) {
         if let Some(k) = self.kits.get(i) {
             self.audio.panic();
-            self.pad_names = kits::apply(&self.params, &self.shared, k);
+            let a = kits::apply(&self.params, &self.shared, k);
+            self.graveyard.extend(a.replaced);
+            self.pad_names = a.names;
             self.kit = i;
-            self.message = format!("Loaded {}", k.name);
+            self.morph = None;
+            self.message = if a.missing.is_empty() {
+                format!("Loaded {}", k.name)
+            } else {
+                format!("Loaded {} · missing samples: {}", k.name, a.missing.join(", "))
+            };
         }
     }
 
@@ -156,14 +250,74 @@ impl App {
         let _ = self.params.play.set(play as u8 as f32);
     }
 
-    fn keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
-            return;
+    // -------------------------------------------------------------- undo
+    fn capture_state(&self) -> State {
+        State {
+            values: self.params.values(),
+            song: self.shared.song(),
+            names: self.pad_names.clone(),
         }
-        let (hits, space) = ctx.input(|i| {
+    }
+
+    fn restore(&mut self, s: &State) {
+        self.params.set_values(&s.values);
+        self.shared.set_song(&s.song);
+        self.pad_names = s.names.clone();
+    }
+
+    /// Record a new undo step whenever the state settles on something new.
+    fn track_undo(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.pointer.any_down()) {
+            return; // wait for the gesture to finish
+        }
+        let now = self.capture_state();
+        match &self.current {
+            Some(c) if *c == now => {}
+            Some(c) => {
+                self.undo.push(c.clone());
+                if self.undo.len() > 200 {
+                    self.undo.remove(0);
+                }
+                self.redo.clear();
+                self.current = Some(now);
+            }
+            None => self.current = Some(now),
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(prev) = self.undo.pop() {
+            let now = self.capture_state();
+            self.redo.push(now);
+            self.restore(&prev);
+            self.current = Some(prev);
+            self.message = "Undo".into();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            let now = self.capture_state();
+            self.undo.push(now);
+            self.restore(&next);
+            self.current = Some(next);
+            self.message = "Redo".into();
+        }
+    }
+
+    // ------------------------------------------------------------- input
+    fn keys(&mut self, ctx: &egui::Context) {
+        let typing = ctx.egui_wants_keyboard_input();
+        let (hits, space, fill, rec, tab, undo, redo) = ctx.input(|i| {
+            let cmd = i.modifiers.command;
             (
-                PAD_KEYS.map(|k| i.key_pressed(k)),
-                i.key_pressed(Key::Space),
+                PAD_KEYS.map(|k| !typing && i.key_pressed(k)),
+                !typing && i.key_pressed(Key::Space),
+                !typing && i.key_down(Key::F),
+                !typing && !cmd && i.key_pressed(Key::R),
+                !typing && i.key_pressed(Key::Tab),
+                cmd && !i.modifiers.shift && i.key_pressed(Key::Z),
+                cmd && ((i.modifiers.shift && i.key_pressed(Key::Z)) || i.key_pressed(Key::Y)),
             )
         });
         for (p, h) in hits.into_iter().enumerate() {
@@ -176,12 +330,28 @@ impl App {
             let playing = on(&self.params.play);
             self.set_playing(!playing);
         }
+        if fill {
+            self.fill_held = true;
+        }
+        if rec {
+            let r = on(&self.params.rec);
+            let _ = self.params.rec.set(!r as u8 as f32);
+        }
+        if tab {
+            self.view = 1 - self.view;
+        }
+        if undo {
+            self.undo();
+        }
+        if redo {
+            self.redo();
+        }
     }
 
-    /// Randomise the selected pad's sound within ranges that suit its model.
+    // ------------------------------------------------------- sound tools
+    /// Randomise the selected pad's layer A within ranges that suit its model.
     fn randomize(&mut self) {
-        let v = &self.params.voices[self.selected];
-        let model = idx(&v.model);
+        let model = idx(&self.params.pads[self.selected].layers[0].model);
         let (dlo, dhi): (f32, f32) = match model {
             M_KICK => (0.25, 1.4),
             M_SNARE | M_CLAP => (0.12, 0.6),
@@ -191,19 +361,38 @@ impl App {
             _ => (0.08, 0.8),
         };
         let r: Vec<f32> = (0..9).map(|_| self.rand()).collect();
-        let v = &self.params.voices[self.selected];
-        let _ = v.tune.set((r[0] - 0.5) * 14.0);
-        let _ = v.decay.set(dlo * (dhi / dlo).powf(r[1]));
-        let _ = v.p1.set(r[2]);
-        let _ = v.p2.set(r[3]);
-        let _ = v.tone.set(r[4]);
-        let _ = v.noise.set(r[5] * if model == M_KICK { 0.4 } else { 1.0 });
-        let _ = v.snap.set(r[6]);
-        let _ = v.drive.set((r[7] - 0.4).max(0.0) * 1.2);
-        let p = self.selected;
-        self.message = format!("Randomised {}", self.pad_names[p]);
+        let l = &self.params.pads[self.selected].layers[0];
+        let _ = l.tune.set((r[0] - 0.5) * 14.0);
+        let _ = l.decay.set(dlo * (dhi / dlo).powf(r[1]));
+        let _ = l.p1.set(r[2]);
+        let _ = l.p2.set(r[3]);
+        let _ = l.tone.set(r[4]);
+        let _ = l.noise.set(r[5] * if model == M_KICK { 0.4 } else { 1.0 });
+        let _ = l.snap.set(r[6]);
+        let _ = l.drive.set((r[7] - 0.4).max(0.0) * 1.2);
+        self.message = format!("Randomised {}", self.pad_names[self.selected]);
     }
 
+    /// Nudge every continuous sound parameter of the selected pad by up to ±8 % of its range.
+    fn vary(&mut self) {
+        let params = self.params.clone();
+        for p in params.pads[self.selected].sound() {
+            let info = p.info();
+            if is_discrete(info.id) || p.get() == info.default && info.id.contains(".b.") {
+                continue;
+            }
+            // leave switched-off things off (a silent layer B, a flat EQ band...)
+            if (info.id.ends_with(".level") || info.id.contains("penv.amt")) && p.get() == 0.0 {
+                continue;
+            }
+            let span = info.max - info.min;
+            let r = self.rand();
+            let _ = p.set(p.get() + (r - 0.5) * 0.16 * span);
+        }
+        self.message = format!("Varied {}", self.pad_names[self.selected]);
+    }
+
+    // ----------------------------------------------------------- exports
     fn export_pad(&mut self) {
         let name = self.pad_names[self.selected].clone();
         let Some(path) = rfd::FileDialog::new()
@@ -214,27 +403,26 @@ impl App {
         else {
             return;
         };
-        let audio = render::render_pad(&self.params, self.selected);
+        let audio = render::render_pad(&self.params, &self.shared, self.selected);
         self.message = match render::write_wav(&path, 1, &audio) {
             Ok(()) => format!("Exported {} ({:.2} s) to {}", name, audio.len() as f32 / render::SR as f32, path.display()),
             Err(e) => format!("Export failed: {e}"),
         };
     }
 
+    fn kit_name(&self) -> String {
+        self.kits.get(self.kit).map(|k| k.name.clone()).unwrap_or_else(|| "Drumforge".into())
+    }
+
     fn export_all_pads(&mut self) {
-        let Some(dir) = rfd::FileDialog::new().set_title("Export all pads to folder").pick_folder() else {
+        let Some(dir) = rfd::FileDialog::new().set_title("Export all hits to folder").pick_folder() else {
             return;
         };
-        let kit = self.kits.get(self.kit).map(|k| k.name.clone()).unwrap_or_default();
+        let kit = self.kit_name();
         let mut n = 0;
         for p in 0..PADS {
-            let audio = render::render_pad(&self.params, p);
-            let file = dir.join(format!(
-                "{} - {:02} {}.wav",
-                kit,
-                p + 1,
-                self.pad_names[p].to_lowercase()
-            ));
+            let audio = render::render_pad(&self.params, &self.shared, p);
+            let file = dir.join(format!("{} - {:02} {}.wav", kit, p + 1, self.pad_names[p].to_lowercase()));
             if render::write_wav(&file, 1, &audio).is_ok() {
                 n += 1;
             }
@@ -245,20 +433,64 @@ impl App {
     fn export_loop(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("WAV audio", &["wav"])
-            .set_file_name("drumforge-loop.wav")
-            .set_title("Export 4-bar loop")
+            .set_file_name(format!("{} loop.wav", self.kit_name()))
+            .set_title("Export loop")
             .save_file()
         else {
             return;
         };
-        let result = render::render_loop(&self.params, &self.shared.pattern(), 4)
+        let bars = self.export_bars as usize;
+        let result = render::render_loop(&self.params, &self.shared, bars, None, 2.0)
             .and_then(|a| render::write_wav(&path, 2, &a).map(|_| a.len()));
         self.message = match result {
-            Ok(n) => format!("Exported {:.1} s loop to {}", n as f32 / (2 * render::SR) as f32, path.display()),
+            Ok(n) => format!("Exported {:.1} s to {}", n as f32 / (2 * render::SR) as f32, path.display()),
             Err(e) => format!("Export failed: {e}"),
         };
     }
 
+    fn export_stems(&mut self) {
+        let Some(dir) = rfd::FileDialog::new().set_title("Export stems to folder").pick_folder() else {
+            return;
+        };
+        let kit = self.kit_name();
+        let bars = self.export_bars as usize;
+        let mut n = 0;
+        let mut err = None;
+        for p in 0..PADS {
+            match render::render_loop(&self.params, &self.shared, bars, Some(p), 2.0) {
+                Ok(a) => {
+                    let file = dir.join(format!("{} stem {:02} {}.wav", kit, p + 1, self.pad_names[p].to_lowercase()));
+                    match render::write_wav(&file, 2, &a) {
+                        Ok(()) => n += 1,
+                        Err(e) => err = Some(e.to_string()),
+                    }
+                }
+                Err(e) => err = Some(e.to_string()),
+            }
+        }
+        self.message = match err {
+            None => format!("Exported {n} stems to {}", dir.display()),
+            Some(e) => format!("Exported {n} stems; error: {e}"),
+        };
+    }
+
+    fn export_midi(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("MIDI file", &["mid"])
+            .set_file_name(format!("{}.mid", self.kit_name()))
+            .set_title("Export pattern as MIDI")
+            .save_file()
+        else {
+            return;
+        };
+        let data = render::midi_file(&self.params, &self.shared, (self.export_bars as usize).max(1));
+        self.message = match std::fs::write(&path, data) {
+            Ok(()) => format!("Exported MIDI to {}", path.display()),
+            Err(e) => format!("Export failed: {e}"),
+        };
+    }
+
+    // ------------------------------------------------------------ meters
     fn update_meters(&mut self, dt: f32) {
         let fall = (-dt * 7.0).exp();
         for p in 0..PADS {
@@ -273,34 +505,13 @@ impl App {
             self.peak[i] = (self.peak[i] * fall).max(v.min(1.0));
             self.hold[i] = (self.hold[i] - dt * 0.4).max(self.peak[i]);
         }
+        self.update_strip_meters(dt);
     }
 
-    fn update_preview(&mut self) {
-        let s = Settings::from(&self.params.voices[self.selected]);
-        let key = Some((self.selected, s));
-        if self.preview.key != key {
-            let mut samples = render_hit(s, 1.0, render::SR as f32, 4.0);
-            // short hits are shown in at least a 250 ms window so they look short
-            samples.resize(samples.len().max(render::SR as usize / 4), 0.0);
-            self.preview.secs = samples.len() as f32 / render::SR as f32;
-            // the view wants a few thousand points: keep the peak of each bucket
-            let buckets = 2048.min(samples.len().max(1));
-            let per = samples.len().div_ceil(buckets).max(1);
-            self.preview.samples = samples
-                .chunks(per)
-                .map(|c| c.iter().copied().fold(0.0f32, |m, x| if x.abs() > m.abs() { x } else { m }))
-                .collect();
-            render::normalise(&mut self.preview.samples, 0.95);
-            self.preview.key = key;
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Top bar
-    // -----------------------------------------------------------------------
-
+    // ----------------------------------------------------------- top bar
     fn top_bar(&mut self, ui: &mut Ui) {
         let theme = crug::theme(ui.ctx());
+        let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
             ui.set_height(40.0);
             let font = egui::FontId::proportional(28.0);
@@ -310,11 +521,10 @@ impl App {
                 let r = crug::paint::engraved_text(ui.painter(), egui::pos2(x, y), egui::Align2::LEFT_CENTER, txt, font.clone(), c, true);
                 x = r.right() + 1.0;
             }
-            ui.add_space(x - ui.cursor().left() + 22.0);
+            ui.add_space(x - ui.cursor().left() + 18.0);
 
             // transport
-            let playing = on(&self.params.play);
-            let mut p = playing;
+            let mut p = on(&self.params.play);
             if ui
                 .add(IconButton::toggle(&mut p, Icon::Play).diameter(34.0).accent(Accent::GREEN).tooltip("Play / stop (Space)"))
                 .changed()
@@ -324,230 +534,102 @@ impl App {
             if ui.add(IconButton::new(Icon::Stop).diameter(34.0).tooltip("Stop")).clicked() {
                 self.set_playing(false);
             }
+            let mut rec = on(&self.params.rec);
+            if ui
+                .add(IconButton::toggle(&mut rec, Icon::Record).diameter(34.0).accent(Accent::RED).tooltip(
+                    "Live record (R): pads you play while running are written into the pattern",
+                ))
+                .changed()
+            {
+                let _ = self.params.rec.set(rec as u8 as f32);
+            }
+            let fill_r = ui.add(PillButton::new("FILL").accent(PAD_COLORS[2]).size(Vec2::new(52.0, 28.0)));
+            if fill_r.is_pointer_button_down_on() {
+                self.fill_held = true;
+            }
+            fill_r.on_hover_text("Hold (or hold F): plays FILL steps, mutes !FILL steps");
             ui.add_space(8.0);
             let mut t = self.params.bpm.get();
             if ui
-                .add(NumberBox::new(&mut t, 40.0..=240.0).decimals(1).unit("BPM").width(96.0))
-                .on_hover_text("Drag or double-click to type")
+                .add(NumberBox::new(&mut t, 40.0..=240.0).decimals(1).unit("BPM").width(92.0))
+                .on_hover_text(if self.audio.clock_sync.load(std::sync::atomic::Ordering::Relaxed) {
+                    "Following MIDI clock"
+                } else {
+                    "Drag or double-click to type"
+                })
                 .changed()
             {
                 let _ = self.params.bpm.set(t.clamp(40.0, 240.0));
             }
-            crug::caption(ui, "TEMPO");
-            ui.add_space(6.0);
-            let mut sw = self.params.swing.get();
-            if ui
-                .add(
-                    Knob::new(&mut sw, 0.0..=0.75)
-                        .diameter(30.0)
-                        .accent(PAD_COLORS[1])
-                        .default_value(0.0)
-                        .show_value(false),
-                )
-                .on_hover_text(format!("Swing {:.0}%", 50.0 + sw / 0.75 * 25.0))
-                .changed()
-            {
-                let _ = self.params.swing.set(sw);
-            }
-            crug::caption(ui, "SWING");
-            ui.add_space(18.0);
+            let (params, shared) = (self.params.clone(), self.shared.clone());
+            let ctl = controls::Ctl { params: &params, shared: &shared };
+            ctl.knob(ui, &params.swing, "", PAD_COLORS[1], 28.0, controls::Fmt::Pct)
+                .on_hover_text(format!("Swing {:.0}%", 50.0 + self.params.swing.get() / 0.75 * 25.0));
+            ui.add_space(8.0);
 
             // kit
-            let name = self
-                .kits
-                .get(self.kit)
-                .map(|k| format!("{}   ·   {}", k.name, k.category))
-                .unwrap_or_default();
-            match PresetBar::new(&name).width(320.0).show(ui) {
+            let name = self.kits.get(self.kit).map(|k| k.name.clone()).unwrap_or_default();
+            match PresetBar::new(&name).width(200.0).show(ui) {
                 Some(PresetAction::Next) => self.load_kit((self.kit + 1) % self.kits.len()),
                 Some(PresetAction::Previous) => self.load_kit((self.kit + self.kits.len() - 1) % self.kits.len()),
                 Some(PresetAction::Save) => {
-                    self.save_name = self.kits.get(self.kit).map(|k| k.name.clone()).unwrap_or_default();
-                    self.show_save = true;
+                    self.save_name = self.kit_name();
+                    self.windows.save_kit = true;
                 }
-                Some(PresetAction::Load) | Some(PresetAction::Browse) => self.show_browser = true,
+                Some(PresetAction::Load) | Some(PresetAction::Browse) => self.windows.kits = true,
                 None => {}
             }
+            if ui.add(PillButton::new("MORPH").accent(PAD_COLORS[5])).on_hover_text("Blend this kit's sound into another kit").clicked() {
+                self.windows.morph = !self.windows.morph;
+            }
+            ui.add_space(6.0);
+            ui.add(Segmented::new(&mut self.view, &["PATTERN", "MIXER"]).accent(PAD_COLORS[3]).segment_width(70.0).height(28.0))
+                .on_hover_text("Switch page (Tab)");
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                if ui
-                    .add(IconButton::new(Icon::Gear).ghost().diameter(30.0).tooltip("Audio & MIDI settings"))
-                    .clicked()
-                {
-                    self.show_settings = !self.show_settings;
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui.add(IconButton::new(Icon::Gear).ghost().diameter(30.0).tooltip("Audio & MIDI settings")).clicked() {
+                    self.windows.settings = !self.windows.settings;
                 }
-                ui.allocate_ui_with_layout(Vec2::new(110.0, 30.0), Layout::top_down(Align::Min), |ui| {
+                ui.allocate_ui_with_layout(Vec2::new(70.0, 30.0), Layout::top_down(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.add_space(6.0);
                     for c in 0..2 {
-                        ui.add(Meter::new(self.peak[c]).peak(self.hold[c]).horizontal().size(Vec2::new(110.0, 7.0)));
+                        ui.add(Meter::new(self.peak[c]).peak(self.hold[c]).horizontal().size(Vec2::new(70.0, 7.0)));
                     }
                 });
-                let mut v = self.params.volume.get();
-                if ui
-                    .add(
-                        Knob::new(&mut v, 0.0..=1.0)
-                            .diameter(30.0)
-                            .accent(theme.palette.text)
-                            .default_value(0.8)
-                            .show_value(false),
-                    )
-                    .changed()
-                {
-                    let _ = self.params.volume.set(v);
+                ctl.knob(ui, &params.volume, "", theme.palette.text, 28.0, controls::Fmt::Pct).on_hover_text("Master volume");
+                if ui.add(PillButton::new("EXPORT")).on_hover_text("Loop, stems, MIDI file, hits").clicked() {
+                    self.windows.export = !self.windows.export;
                 }
-                crug::caption(ui, "VOLUME");
-                ui.add_space(4.0);
-                if ui
-                    .add(IconButton::new(Icon::Upload).ghost().diameter(30.0).tooltip("Export a 4-bar loop of the pattern as WAV"))
-                    .clicked()
-                {
-                    self.export_loop();
+                let can_redo = !self.redo.is_empty();
+                if ui.add_enabled(can_redo, IconButton::new(Icon::ArrowRight).ghost().diameter(28.0).tooltip("Redo (Ctrl/Cmd+Shift+Z)")).clicked() {
+                    self.redo();
                 }
-                crug::caption(ui, "LOOP");
+                let can_undo = !self.undo.is_empty();
+                if ui.add_enabled(can_undo, IconButton::new(Icon::ArrowLeft).ghost().diameter(28.0).tooltip("Undo (Ctrl/Cmd+Z)")).clicked() {
+                    self.undo();
+                }
             });
         });
-    }
-
-    // -----------------------------------------------------------------------
-    // Voice editor
-    // -----------------------------------------------------------------------
-
-    fn voice_module(&mut self, ui: &mut Ui, size: Vec2) {
-        let sel = self.selected;
-        let accent = PAD_COLORS[sel];
-        let params = self.params.clone();
-        let v = &params.voices[sel];
-        let title = format!("PAD {}  ·  {}", sel + 1, self.pad_names[sel]);
-        let model = idx(&v.model).min(MODELS.len() - 1);
-        Module::new(title)
-            .id_salt("voice")
-            .min_size(size)
-            .header(move |ui| {
-                let mut model = model;
-                if ui
-                    .add(Segmented::new(&mut model, &MODELS).accent(accent).segment_width(56.0).height(24.0))
-                    .changed()
-                {
-                    let _ = v.model.set(model as f32);
-                }
-            })
-            .show(ui, |ui| {
-                ui.set_min_size(size - Vec2::new(36.0, 50.0));
-                let labels = MODEL_LABELS[model];
-                let captions = ["TUNE", "DECAY", labels[0], labels[1], labels[2], labels[3], labels[4], "DRIVE"];
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 16.0;
-                    for (k, (p, cap)) in v.macros().into_iter().zip(captions).enumerate() {
-                        let info = p.info();
-                        let mut x = p.get();
-                        let mut knob = Knob::new(&mut x, info.min..=info.max)
-                            .diameter(58.0)
-                            .label(cap)
-                            .accent(accent)
-                            .default_value(info.default);
-                        knob = match k {
-                            0 => knob.bipolar().step(0.1).formatter(|t| format!("{t:+.1} st")),
-                            1 => knob.logarithmic().formatter(|d| {
-                                if d < 1.0 {
-                                    format!("{:.0} ms", d * 1000.0)
-                                } else {
-                                    format!("{d:.2} s")
-                                }
-                            }),
-                            _ => knob.formatter(|n| format!("{:.0}%", n * 100.0)),
-                        };
-                        if ui.add(knob).changed() {
-                            let _ = p.set(x);
-                        }
-                    }
-                });
-                ui.add_space(8.0);
-                // waveform of one hit
-                let now = ui.input(|i| i.time);
-                let mut view = WaveformView::new(&self.preview.samples)
-                    .size(Vec2::new(ui.available_width(), 118.0))
-                    .duration(self.preview.secs)
-                    .accent(accent);
-                if let Some(t0) = self.hit_at {
-                    let t = (now - t0) as f32;
-                    if t < self.preview.secs {
-                        view = view.playhead(t / self.preview.secs.max(1e-3));
-                    } else {
-                        self.hit_at = None;
-                    }
-                }
-                let r = ui.add(view);
-                if r.clicked() {
-                    let ctx = ui.ctx().clone();
-                    self.hit(&ctx, sel, 1.0);
-                }
-                r.on_hover_text("Click to audition");
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if ui.add(PillButton::new("AUDITION").accent(accent)).clicked() {
-                        let ctx = ui.ctx().clone();
-                        self.hit(&ctx, sel, 1.0);
-                    }
-                    if ui.add(PillButton::new("RANDOMISE").accent(accent)).clicked() {
-                        self.randomize();
-                        let ctx = ui.ctx().clone();
-                        self.hit(&ctx, sel, 1.0);
-                    }
-                    if ui.add(PillButton::new("EXPORT WAV").accent(accent)).on_hover_text("Save this hit as a 48 kHz WAV one-shot").clicked() {
-                        self.export_pad();
-                    }
-                    if ui.add(PillButton::new("EXPORT KIT").accent(accent)).on_hover_text("Save all eight hits as WAVs into a folder").clicked() {
-                        self.export_all_pads();
-                    }
-                    ui.add_space(10.0);
-                    crug::caption(ui, "NAME");
-                    let mut name = self.pad_names[sel].clone();
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut name).desired_width(96.0).char_limit(10))
-                        .changed()
-                    {
-                        self.pad_names[sel] = name.to_uppercase();
-                    }
-                    ui.add_space(6.0);
-                    crug::caption(ui, "CHOKE");
-                    let mut ch = idx(&v.choke).min(4);
-                    if ui
-                        .add(Segmented::new(&mut ch, &["–", "1", "2", "3", "4"]).accent(accent).segment_width(26.0).height(24.0))
-                        .on_hover_text("Pads in the same choke group cut each other off (open / closed hat)")
-                        .changed()
-                    {
-                        let _ = v.choke.set(ch as f32);
-                    }
-                });
-            });
+        let _ = ctx;
     }
 
     fn pads_module(&mut self, ui: &mut Ui, size: Vec2) {
         let labels: Vec<&str> = self.pad_names.iter().map(|s| s.as_str()).collect();
-        let lit = self.lit;
-        let sel = self.selected;
+        let mut lit = self.lit;
+        lit[self.selected] = lit[self.selected].max(0.18);
+        let rec = on(&self.params.rec);
         let hits = Module::new("PADS")
             .id_salt("pads")
             .min_size(size)
             .header(|ui| {
-                crug::caption(ui, "KEYS 1–8");
+                crug::caption(ui, if rec { "● RECORDING" } else { "KEYS 1–8" });
             })
             .show(ui, |ui| {
                 ui.set_min_size(size - Vec2::new(36.0, 50.0));
                 ui.add_space(6.0);
-                let mut lit2 = lit;
-                // keep the selected pad faintly lit
-                lit2[sel] = lit2[sel].max(0.18);
-                // pad 0 is bottom-left, like hardware
-                DrumPads::new(4, 2)
-                    .labels(&labels)
-                    .lit(&lit2)
-                    .colors(&PAD_COLORS)
-                    .pad_size(108.0)
-                    .show(ui)
+                DrumPads::new(4, 2).labels(&labels).lit(&lit).colors(&PAD_COLORS).pad_size(108.0).show(ui)
             })
             .inner;
         let ctx = ui.ctx().clone();
@@ -557,221 +639,20 @@ impl App {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Sequencer + mixer
-    // -----------------------------------------------------------------------
-
-    fn sequencer_module(&mut self, ui: &mut Ui, size: Vec2) {
-        // mirror the shared pattern into the widget's rows
-        for p in 0..PADS {
-            for s in 0..STEPS {
-                self.rows[p][s] = self.shared.step_vel(p, s) as f32 / 127.0;
-            }
-        }
-        let playhead = self.shared.playhead();
-        let labels: Vec<&str> = self.pad_names.iter().map(|s| s.as_str()).collect();
-        let params = self.params.clone();
-        let shared = self.shared.clone();
-        let mut select = None;
-        let rows = &mut self.rows;
-        let sel = self.selected;
-        Module::new("SEQUENCER")
-            .id_salt("seq")
-            .min_size(size)
-            .header(|ui| {
-                if ui.add(PillButton::new("CLEAR")).on_hover_text("Clear the whole pattern").clicked() {
-                    shared.clear_pattern();
-                }
-                crug::caption(ui, "CLICK · DRAG TO PAINT · SCROLL FOR VELOCITY");
-            })
-            .show(ui, |ui| {
-                ui.set_min_size(size - Vec2::new(36.0, 50.0));
-                ui.horizontal_top(|ui| {
-                    let mut seq = StepSequencer::new(rows)
-                        .labels(&labels)
-                        .colors(&PAD_COLORS)
-                        .cell_size(Vec2::new(30.0, ROW_PITCH - 4.0));
-                    if playhead >= 0 {
-                        seq = seq.playhead(playhead as usize);
-                    }
-                    if ui.add(seq).changed() {
-                        for p in 0..PADS {
-                            for s in 0..STEPS {
-                                let v = (rows[p][s] * 127.0).round() as u8;
-                                if v != shared.step_vel(p, s) {
-                                    shared.set_step(p, s, v);
-                                }
-                            }
-                        }
-                    }
-                    ui.add_space(14.0);
-                    // per-pad mixer: one line per sequencer row, placed at the row's exact rect
-                    let (area, _) = ui.allocate_exact_size(Vec2::new(226.0, 12.0 + PADS as f32 * ROW_PITCH), egui::Sense::hover());
-                    for p in 0..PADS {
-                        let vp = &params.voices[p];
-                        let y = area.top() + 6.0 + p as f32 * ROW_PITCH + (ROW_PITCH - 4.0) * 0.5;
-                        let at = |x: f32, w: f32, h: f32| egui::Rect::from_center_size(egui::pos2(area.left() + x + w * 0.5, y), Vec2::new(w, h));
-                        let mut m = on(&vp.mute);
-                        if ui.put(at(0.0, 24.0, 22.0), ToggleChip::new(&mut m, "M").accent(Accent::RED).size(Vec2::new(24.0, 22.0))).changed() {
-                            let _ = vp.mute.set(m as u8 as f32);
-                        }
-                        let mut so = on(&vp.solo);
-                        if ui.put(at(28.0, 24.0, 22.0), ToggleChip::new(&mut so, "S").accent(Accent::ORANGE).size(Vec2::new(24.0, 22.0))).changed() {
-                            let _ = vp.solo.set(so as u8 as f32);
-                        }
-                        let mut lv = vp.level.get();
-                        let r = ui.put(
-                            at(60.0, 84.0, 22.0),
-                            Fader::new(&mut lv, 0.0..=1.0)
-                                .horizontal()
-                                .length(84.0)
-                                .thickness(14.0)
-                                .accent(PAD_COLORS[p])
-                                .default_value(0.8),
-                        );
-                        if r.changed() {
-                            let _ = vp.level.set(lv);
-                        }
-                        r.on_hover_text(format!("Level {:.0}%", lv * 100.0));
-                        for (j, (prm, tip)) in [(&vp.pan, "Pan"), (&vp.send, "Reverb send")].into_iter().enumerate() {
-                            let mut x = prm.get();
-                            let info = prm.info();
-                            let mut k = Knob::new(&mut x, info.min..=info.max)
-                                .diameter(20.0)
-                                .accent(if j == 0 { PAD_COLORS[p] } else { FX_COL })
-                                .default_value(info.default)
-                                .show_value(false);
-                            if j == 0 {
-                                k = k.bipolar();
-                            }
-                            let r = ui.put(at(150.0 + j as f32 * 28.0, 26.0, 26.0).translate(Vec2::new(0.0, -2.0)), k);
-                            if r.changed() {
-                                let _ = prm.set(x);
-                            }
-                            r.on_hover_text(if j == 0 { format!("Pan {:+.0}", x * 100.0) } else { format!("{tip} {:.0}%", x * 100.0) });
-                        }
-                        let led = ui.interact(at(210.0, 14.0, 14.0), ui.scope_id().with(("sel", p)), egui::Sense::click());
-                        ui.put(at(210.0, 14.0, 14.0), Led::new(if p == sel { 1.0 } else { 0.15 }).color(PAD_COLORS[p]).radius(4.0));
-                        if led.on_hover_text("Edit this pad").clicked() {
-                            select = Some(p);
-                        }
-                    }
-                });
-            });
-        if let Some(p) = select {
-            self.selected = p;
-        }
-    }
-
-    fn fx_module(&mut self, ui: &mut Ui, size: Vec2) {
-        let params = self.params.clone();
-        Module::new("BUS FX")
-            .id_salt("fx")
-            .min_size(size)
-            .show(ui, |ui| {
-                ui.set_min_size(size - Vec2::new(36.0, 50.0));
-                let row = |ui: &mut Ui, title: &str, on_p: &P, knobs: &[(Option<P>, &str)]| {
-                    ui.horizontal(|ui| {
-                        ui.set_height(84.0);
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        ui.vertical(|ui| {
-                            ui.set_width(70.0);
-                            ui.add_space(14.0);
-                            let mut o = on(on_p);
-                            ui.horizontal(|ui| {
-                                if ui.add(IconButton::toggle(&mut o, Icon::Power).diameter(24.0).accent(FX_COL)).changed() {
-                                    let _ = on_p.set(o as u8 as f32);
-                                }
-                                crug::caption(ui, title);
-                            });
-                        });
-                        ui.add_enabled_ui(on(on_p), |ui| {
-                            for (p, cap) in knobs {
-                                let Some(p) = p else { continue };
-                                let info = p.info();
-                                let mut x = p.get();
-                                let unit = info.unit.to_string();
-                                let mut k = Knob::new(&mut x, info.min..=info.max)
-                                    .diameter(42.0)
-                                    .label(*cap)
-                                    .accent(FX_COL)
-                                    .default_value(info.default)
-                                    .formatter(move |v| match unit.as_str() {
-                                        "dB" => format!("{v:.1} dB"),
-                                        "ms" => format!("{v:.0} ms"),
-                                        "s" => format!("{v:.2} s"),
-                                        "Hz" => crug::format_hz(v),
-                                        "" if v > 1.0 => format!("{v:.1}"),
-                                        _ => format!("{:.0}%", v * 100.0),
-                                    });
-                                if matches!(info.unit, "Hz" | "ms") || info.max / info.min.max(1e-3) > 50.0 && info.min > 0.0 {
-                                    k = k.logarithmic();
-                                }
-                                if ui.add(k).changed() {
-                                    let _ = p.set(x);
-                                }
-                            }
-                        });
-                    });
-                };
-                let b = &params.bus;
-                row(
-                    ui,
-                    "DRIVE",
-                    &params.bus_on[0],
-                    &[(Params::fx(&b[0], "drive"), "AMOUNT"), (Params::fx(&b[0], "mix"), "MIX")],
-                );
-                row(
-                    ui,
-                    "COMP",
-                    &params.bus_on[1],
-                    &[
-                        (Params::fx(&b[1], "threshold_db"), "THRESH"),
-                        (Params::fx(&b[1], "ratio"), "RATIO"),
-                        (Params::fx(&b[1], "attack_ms"), "ATTACK"),
-                        (Params::fx(&b[1], "makeup_db"), "MAKEUP"),
-                    ],
-                );
-                row(
-                    ui,
-                    "REVERB",
-                    &params.rev_on,
-                    &[
-                        (Params::fx(&params.rev, "rt60"), "DECAY"),
-                        (Params::fx(&params.rev, "damping_hz"), "DAMP"),
-                        (Params::fx(&params.rev, "predelay_ms"), "PRE"),
-                    ],
-                );
-            });
-    }
-
-    // -----------------------------------------------------------------------
-    // Windows
-    // -----------------------------------------------------------------------
-
+    // ----------------------------------------------------------- windows
     fn windows(&mut self, ctx: &egui::Context) {
-        if self.show_settings {
-            let mut open = true;
-            egui::Window::new("Audio & MIDI")
-                .open(&mut open)
-                .resizable(false)
-                .collapsible(false)
-                .show(ctx, |ui| self.settings_ui(ui));
-            self.show_settings &= open;
+        let mut w = std::mem::take(&mut self.windows);
+        if w.settings {
+            egui::Window::new("Audio & MIDI").open(&mut w.settings).resizable(false).collapsible(false).show(ctx, |ui| self.settings_ui(ui));
         }
-        if self.show_save {
-            let mut open = true;
+        if w.save_kit {
             let mut save = false;
-            egui::Window::new("Save kit")
-                .open(&mut open)
-                .resizable(false)
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    let r = ui.text_edit_singleline(&mut self.save_name);
-                    r.request_focus();
-                    save = ui.button("Save").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-                    ui.label(egui::RichText::new(kits::user_dir().display().to_string()).weak().small());
-                });
+            egui::Window::new("Save kit").open(&mut w.save_kit).resizable(false).collapsible(false).show(ctx, |ui| {
+                let r = ui.text_edit_singleline(&mut self.save_name);
+                r.request_focus();
+                save = ui.button("Save").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                ui.label(egui::RichText::new("Saves all pads, mixer, effects, patterns A–D, the chain and sample paths").weak().small());
+            });
             if save && !self.save_name.trim().is_empty() {
                 let k = kits::capture(&self.params, &self.shared, &self.pad_names, self.save_name.trim());
                 match kits::save(&kits::user_dir(), &k) {
@@ -783,146 +664,341 @@ impl App {
                     }
                     Err(e) => self.message = format!("Save failed: {e}"),
                 }
-                open = false;
+                w.save_kit = false;
             }
-            self.show_save &= open;
         }
-        if self.show_browser {
-            let mut open = true;
+        if w.kits {
             let mut load = None;
-            egui::Window::new("Kits")
-                .open(&mut open)
-                .default_width(300.0)
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                        let mut cats: Vec<&str> = self.kits.iter().map(|k| k.category.as_str()).collect();
-                        cats.sort();
-                        cats.dedup();
-                        for c in cats {
-                            ui.label(egui::RichText::new(c.to_uppercase()).color(PAD_COLORS[0]).small());
-                            for (i, k) in self.kits.iter().enumerate().filter(|(_, k)| k.category == c) {
-                                if ui.selectable_label(i == self.kit, &k.name).clicked() {
-                                    load = Some(i);
-                                }
+            egui::Window::new("Kits").open(&mut w.kits).default_width(300.0).collapsible(false).show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    let mut cats: Vec<&str> = self.kits.iter().map(|k| k.category.as_str()).collect();
+                    cats.sort();
+                    cats.dedup();
+                    for c in cats {
+                        ui.label(egui::RichText::new(c.to_uppercase()).color(PAD_COLORS[0]).small());
+                        for (i, k) in self.kits.iter().enumerate().filter(|(_, k)| k.category == c) {
+                            if ui.selectable_label(i == self.kit, &k.name).clicked() {
+                                load = Some(i);
                             }
-                            ui.add_space(6.0);
                         }
-                    });
+                        ui.add_space(6.0);
+                    }
                 });
+            });
             if let Some(i) = load {
                 self.load_kit(i);
             }
-            self.show_browser &= open;
+        }
+        if w.library {
+            self.library_window(ctx, &mut w.library);
+        }
+        if w.save_sound {
+            let mut save = false;
+            egui::Window::new("Save sound").open(&mut w.save_sound).resizable(false).collapsible(false).show(ctx, |ui| {
+                let r = ui.text_edit_singleline(&mut self.save_name);
+                r.request_focus();
+                save = ui.button("Save to library").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                ui.label(egui::RichText::new("Layers, envelopes, filter, crush, inserts and the sample path").weak().small());
+            });
+            if save && !self.save_name.trim().is_empty() {
+                let smp = self.shared.sample(self.selected);
+                let s = kits::capture_sound(&self.params.pads[self.selected], smp.as_deref(), self.save_name.trim());
+                match kits::save_sound(&s) {
+                    Ok(path) => {
+                        self.message = format!("Saved sound {}", path.display());
+                        self.sounds.retain(|x| !(x.source == "User" && x.name == s.name));
+                        self.sounds.push(s);
+                    }
+                    Err(e) => self.message = format!("Save failed: {e}"),
+                }
+                w.save_sound = false;
+            }
+        }
+        if w.export {
+            egui::Window::new("Export").open(&mut w.export).resizable(false).collapsible(false).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Bars");
+                    ui.add(NumberBox::new(&mut self.export_bars, 1.0..=64.0).decimals(0).width(52.0));
+                    ui.label(egui::RichText::new(if on(&self.params.song) { "of the song chain" } else { "of the current pattern" }).weak());
+                });
+                ui.add_space(6.0);
+                if ui.button("Loop  ·  stereo WAV through the full mix").clicked() {
+                    self.export_loop();
+                }
+                if ui.button("Stems  ·  one stereo WAV per pad").clicked() {
+                    self.export_stems();
+                }
+                if ui.button("MIDI file  ·  GM drum notes on channel 10").clicked() {
+                    self.export_midi();
+                }
+                if ui.button("All hits  ·  eight one-shot WAVs").clicked() {
+                    self.export_all_pads();
+                }
+            });
+        }
+        if w.morph {
+            self.morph_window(ctx, &mut w.morph);
+        }
+        // keep flags opened by actions inside the windows
+        let opened = std::mem::take(&mut self.windows);
+        self.windows = Windows {
+            settings: w.settings || opened.settings,
+            save_kit: w.save_kit || opened.save_kit,
+            kits: w.kits || opened.kits,
+            library: w.library || opened.library,
+            save_sound: w.save_sound || opened.save_sound,
+            export: w.export || opened.export,
+            morph: w.morph || opened.morph,
+        };
+    }
+
+    fn library_window(&mut self, ctx: &egui::Context, open: &mut bool) {
+        let mut load = None;
+        egui::Window::new(format!("Sound library  →  pad {}", self.selected + 1))
+            .open(open)
+            .default_width(340.0)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Filter");
+                    ui.text_edit_singleline(&mut self.sound_filter);
+                });
+                ui.label(egui::RichText::new("Click a sound to load it onto the selected pad").weak().small());
+                ui.add_space(4.0);
+                let f = self.sound_filter.to_lowercase();
+                egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
+                    for (m, model) in MODELS.iter().enumerate() {
+                        let items: Vec<(usize, &Sound)> = self
+                            .sounds
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| s.category == *model)
+                            .filter(|(_, s)| f.is_empty() || s.name.to_lowercase().contains(&f) || s.source.to_lowercase().contains(&f))
+                            .collect();
+                        if items.is_empty() {
+                            continue;
+                        }
+                        ui.label(egui::RichText::new(*model).color(PAD_COLORS[m % PADS]).small());
+                        for (i, s) in items {
+                            let label = format!("{}   ·   {}", s.name, s.source);
+                            if ui.selectable_label(false, label).clicked() {
+                                load = Some(i);
+                            }
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+            });
+        if let Some(i) = load {
+            let s = self.sounds[i].clone();
+            let smp = kits::apply_sound(&self.params.pads[self.selected], &s);
+            let old = self.shared.set_sample(self.selected, smp);
+            self.retire(old);
+            self.message = format!("Loaded {} onto pad {}", s.name, self.selected + 1);
+            self.hit(ctx, self.selected, 1.0);
         }
     }
 
+    fn morph_window(&mut self, ctx: &egui::Context, open: &mut bool) {
+        let names: Vec<String> = self.kits.iter().map(|k| k.name.clone()).collect();
+        egui::Window::new("Kit morph").open(open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.label(egui::RichText::new("Blends every sound, mixer and effect setting from this kit towards another. Patterns stay as they are.").weak().small());
+            ui.add_space(6.0);
+            let mut target = self.morph.as_ref().map(|m| m.target).unwrap_or(usize::MAX);
+            egui::ComboBox::from_label("Towards")
+                .selected_text(names.get(target).cloned().unwrap_or_else(|| "choose a kit".into()))
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        ui.selectable_value(&mut target, i, n);
+                    }
+                });
+            if target != usize::MAX && self.morph.as_ref().map(|m| m.target) != Some(target) {
+                let from = self.params.values();
+                let to = kits::values_of(&self.params, &self.kits[target]);
+                self.morph = Some(Morph { target, from, to, amount: 0.0 });
+            }
+            if let Some(m) = &mut self.morph {
+                ui.add_space(8.0);
+                let mut a = m.amount;
+                if ui
+                    .add(Fader::new(&mut a, 0.0..=1.0).horizontal().length(300.0).thickness(18.0).accent(PAD_COLORS[5]))
+                    .changed()
+                {
+                    m.amount = a;
+                    let vals: Vec<f32> = self
+                        .params
+                        .all
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            let (x, y) = (m.from[i], m.to[i]);
+                            if is_discrete(p.info().id) {
+                                if a < 0.5 { x } else { y }
+                            } else {
+                                x + (y - x) * a
+                            }
+                        })
+                        .collect();
+                    self.params.set_values(&vals);
+                }
+                ui.label(egui::RichText::new(format!("{:.0}% towards {}", m.amount * 100.0, names[m.target])).weak());
+            }
+        });
+    }
+
     fn settings_ui(&mut self, ui: &mut Ui) {
-        let audio = &mut self.audio;
-        ui.label(egui::RichText::new(&audio.status).weak());
+        ui.label(egui::RichText::new(&self.audio.status).weak());
         ui.add_space(6.0);
-        let current = audio
-            .device
-            .and_then(|i| self.devices.get(i).cloned())
-            .unwrap_or_else(|| "System default".into());
+        let current = self.audio.device.and_then(|i| self.devices.get(i).cloned()).unwrap_or_else(|| "System default".into());
         let mut pick: Option<Option<usize>> = None;
         egui::ComboBox::from_label("Output").selected_text(current).width(260.0).show_ui(ui, |ui| {
-            if ui.selectable_label(audio.device.is_none(), "System default").clicked() {
+            if ui.selectable_label(self.audio.device.is_none(), "System default").clicked() {
                 pick = Some(None);
             }
             for (i, d) in self.devices.iter().enumerate() {
-                if ui.selectable_label(audio.device == Some(i), d).clicked() {
+                if ui.selectable_label(self.audio.device == Some(i), d).clicked() {
                     pick = Some(Some(i));
                 }
             }
         });
         if let Some(d) = pick {
-            audio.start(d, true);
+            self.audio.start(d, true);
         }
-        let midi_name = audio
-            .midi_port
-            .and_then(|i| self.midi_ports.get(i).cloned())
-            .unwrap_or_else(|| "None".into());
-        let mut mpick: Option<Option<usize>> = None;
-        egui::ComboBox::from_label("MIDI input").selected_text(midi_name).width(260.0).show_ui(ui, |ui| {
-            if ui.selectable_label(audio.midi_port.is_none(), "None").clicked() {
-                mpick = Some(None);
-            }
-            for (i, d) in self.midi_ports.iter().enumerate() {
-                if ui.selectable_label(audio.midi_port == Some(i), d).clicked() {
-                    mpick = Some(Some(i));
+        let port_combo = |ui: &mut Ui, label: &str, ports: &[String], cur: Option<usize>| -> Option<Option<usize>> {
+            let mut pick = None;
+            let name = cur.and_then(|i| ports.get(i).cloned()).unwrap_or_else(|| "None".into());
+            egui::ComboBox::from_label(label).selected_text(name).width(260.0).show_ui(ui, |ui| {
+                if ui.selectable_label(cur.is_none(), "None").clicked() {
+                    pick = Some(None);
                 }
-            }
-        });
-        if let Some(m) = mpick {
-            self.message = match audio.connect_midi(m) {
-                Ok(()) => "MIDI connected".into(),
+                for (i, d) in ports.iter().enumerate() {
+                    if ui.selectable_label(cur == Some(i), d).clicked() {
+                        pick = Some(Some(i));
+                    }
+                }
+            });
+            pick
+        };
+        if let Some(m) = port_combo(ui, "MIDI input", &self.midi_ports, self.audio.midi_port) {
+            self.message = match self.audio.connect_midi(m) {
+                Ok(()) => "MIDI input connected".into(),
                 Err(e) => format!("MIDI: {e}"),
             };
+            self.settings.midi_in = m.and_then(|i| self.midi_ports.get(i).cloned());
+            self.settings.save();
+        }
+        if let Some(m) = port_combo(ui, "MIDI output", &self.midi_out_ports, self.audio.midi_out_port) {
+            self.message = match self.audio.connect_midi_out(m) {
+                Ok(()) => "MIDI output connected".into(),
+                Err(e) => format!("MIDI out: {e}"),
+            };
+            self.settings.midi_out = m.and_then(|i| self.midi_out_ports.get(i).cloned());
+            self.settings.save();
+        }
+        let mut sync = self.audio.clock_sync.load(std::sync::atomic::Ordering::Relaxed);
+        if ui.checkbox(&mut sync, "Follow MIDI clock (tempo, start, stop)").changed() {
+            self.audio.clock_sync.store(sync, std::sync::atomic::Ordering::Relaxed);
+            self.settings.clock_sync = sync;
+            self.settings.save();
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui.button("Restart audio").clicked() {
-                audio.start(audio.device, true);
+                self.audio.start(self.audio.device, true);
             }
             if ui.button("Refresh devices").clicked() {
                 self.devices = Audio::output_devices();
                 self.midi_ports = Audio::midi_ports();
+                self.midi_out_ports = Audio::midi_out_ports();
             }
             if ui.button("Panic").clicked() {
-                audio.panic();
+                self.audio.panic();
+            }
+        });
+        ui.separator();
+        ui.label(egui::RichText::new("MIDI LEARN").small().color(PAD_COLORS[0]));
+        ui.label(egui::RichText::new("Right-click any knob → MIDI learn, then move a control.").weak().small());
+        let maps = self.shared.mappings();
+        if maps.is_empty() {
+            ui.label(egui::RichText::new("No mappings yet").weak());
+        }
+        egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+            for (cc, i) in maps {
+                ui.horizontal(|ui| {
+                    let name = self.params.all.get(i).map(|p| p.info().id.to_string()).unwrap_or_default();
+                    ui.label(format!("CC {cc:>3}  →  {name}"));
+                    if ui.small_button("forget").clicked() {
+                        self.shared.map_cc(cc, None);
+                    }
+                });
             }
         });
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new("Pads answer the GM drum notes 36 38 39 42 46 45 50 56 on any channel.\nKeys 1–8 hit pads · Space plays / stops.")
-                .weak(),
+            egui::RichText::new(
+                "Pads answer GM drum notes 36 38 39 42 46 45 50 56 (any channel); MIDI out sends the sequencer on channel 10.\n\
+                 Keys: 1–8 pads · Space play · R record · hold F fill · Tab page · Ctrl/Cmd+Z undo",
+            )
+            .weak(),
         );
     }
 
     /// Draw one frame of the whole interface into `root`.
     pub fn show(&mut self, root: &mut Ui) {
         let ctx = root.ctx().clone();
+        self.ctx = Some(ctx.clone());
         self.frame += 1;
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        self.fill_held = false; // momentary: set again below while held
         self.update_meters(dt);
         self.update_preview();
         self.keys(&ctx);
+        if let Some(i) = self.shared.take_learned() {
+            let name = self.params.all.get(i).map(|p| p.info().name).unwrap_or("");
+            self.message = format!("Mapped CC {} to {name}", self.shared.cc_for(i).unwrap_or(0));
+        }
         let theme = crug::theme(&ctx);
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.palette.background)
-                    .inner_margin(egui::Margin { left: 22, right: 22, top: 14, bottom: 10 }),
-            )
+            .frame(egui::Frame::new().fill(theme.palette.background).inner_margin(egui::Margin { left: 22, right: 22, top: 14, bottom: 8 }))
             .show(root, |ui| {
                 self.top_bar(ui);
-                ui.add_space(12.0);
+                ui.add_space(10.0);
                 let w = ui.available_width();
                 let gap = 14.0;
-                let pads_w = 4.0 * 118.0 + 30.0;
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    let vs = Vec2::new(w - pads_w - gap, 340.0);
-                    ui.allocate_ui(vs, |ui| self.voice_module(ui, vs));
-                    let ps = Vec2::new(pads_w, 340.0);
-                    ui.allocate_ui(ps, |ui| self.pads_module(ui, ps));
-                });
-                ui.add_space(gap);
-                let fx_w = 450.0;
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    let ss = Vec2::new(w - fx_w - gap, 372.0);
+                if self.view == 0 {
+                    let pads_w = 4.0 * 118.0 + 30.0;
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let vs = Vec2::new(w - pads_w - gap, 340.0);
+                        ui.allocate_ui(vs, |ui| self.voice_module(ui, vs));
+                        let ps = Vec2::new(pads_w, 340.0);
+                        ui.allocate_ui(ps, |ui| self.pads_module(ui, ps));
+                    });
+                    ui.add_space(gap);
+                    let ss = Vec2::new(w, 400.0);
                     ui.allocate_ui(ss, |ui| self.sequencer_module(ui, ss));
-                    let fs = Vec2::new(fx_w, 372.0);
-                    ui.allocate_ui(fs, |ui| self.fx_module(ui, fs));
-                });
+                } else {
+                    let ms = Vec2::new(w, ui.available_height() - 24.0);
+                    self.mixer_page(ui, ms);
+                }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    let status = if self.message.is_empty() { self.audio.status.clone() } else { self.message.clone() };
+                    let status = if self.shared.learning().is_some() {
+                        "MIDI learn: move a control on your MIDI device…".to_string()
+                    } else if self.message.is_empty() {
+                        self.audio.status.clone()
+                    } else {
+                        self.message.clone()
+                    };
                     ui.label(egui::RichText::new(status).weak().small());
                 });
             });
         self.windows(&ctx);
+        let _ = self.params.fill.set(self.fill_held as u8 as f32);
+        self.track_undo(&ctx);
+        if self.frame.is_multiple_of(60) {
+            self.settings.sync_mappings(&self.params, &self.shared);
+        }
         ctx.request_repaint();
     }
 }

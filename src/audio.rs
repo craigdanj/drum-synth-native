@@ -6,12 +6,15 @@
 //!   works; the audio is discarded.
 //!
 //! The UI (pad hits) and the MIDI-input thread each send notes through a [`NoteSink`].
+//! MIDI input can also follow an external **MIDI clock** (tempo, start, stop);
+//! MIDI output sends the sequencer's hits to another device.
 
 use crate::dsp::{build_engine, shared::Shared, TapConsumer};
 use crate::params::Params;
 use soniclaw::core::{Event, MidiMessage, ProcessSpec};
 use soniclaw::device::{event_channel, EventSender, OutputHost, Telemetry};
 use std::sync::atomic::{AtomicBool, Ordering};
+use soniclaw::midi::output::{native as midi_out, Clock, OutputWorker};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -61,8 +64,12 @@ pub struct Audio {
     pub ui: NoteSink,
     /// Shared with the MIDI callback thread; swapped on restart.
     midi: Arc<Mutex<NoteSink>>,
-    midi_conn: Option<soniclaw::midi::native::Connection>,
+    midi_conn: Option<soniclaw::midi::packets_native::Connection>,
     pub midi_port: Option<usize>,
+    /// Follow incoming MIDI clock (tempo, start/stop).
+    pub clock_sync: Arc<AtomicBool>,
+    midi_out_worker: Option<OutputWorker>,
+    pub midi_out_port: Option<usize>,
     pub tap: Option<TapConsumer>,
     pub device: Option<usize>,
     pub status: String,
@@ -81,6 +88,9 @@ impl Audio {
             midi: Arc::new(Mutex::new(NoteSink::None)),
             midi_conn: None,
             midi_port: None,
+            clock_sync: Arc::new(AtomicBool::new(false)),
+            midi_out_worker: None,
+            midi_out_port: None,
             tap: None,
             device: None,
             status: String::new(),
@@ -95,6 +105,10 @@ impl Audio {
 
     pub fn midi_ports() -> Vec<String> {
         soniclaw::midi::native::input_ports().unwrap_or_default()
+    }
+
+    pub fn midi_out_ports() -> Vec<String> {
+        midi_out::ports().unwrap_or_default()
     }
 
     /// (Re)start audio on `device` (None = system default). Falls back to preview.
@@ -210,15 +224,50 @@ impl Audio {
         self.midi_port = None;
         let Some(port) = port else { return Ok(()) };
         let sink = self.midi.clone();
-        let conn = soniclaw::midi::native::connect_input(port, move |m| {
+        let params = self.params.clone();
+        let sync = self.clock_sync.clone();
+        let mut parser = soniclaw::midi::Parser::default();
+        let mut clock = ClockFollower::default();
+        let conn = soniclaw::midi::packets_native::connect(port, move |stamp_us, packet| {
             // MIDI thread only; the audio thread never touches this lock.
-            if let Ok(mut s) = sink.lock() {
-                s.send(m);
+            let bytes = packet.bytes();
+            match bytes.first() {
+                Some(0xF8) | Some(0xFA) | Some(0xFB) | Some(0xFC) => {
+                    if sync.load(Ordering::Relaxed) {
+                        clock.feed(bytes[0], stamp_us, &params);
+                    }
+                }
+                _ => {
+                    for b in bytes {
+                        if let Some(m) = parser.feed(*b) {
+                            if let Ok(mut s) = sink.lock() {
+                                s.send(m);
+                            }
+                        }
+                    }
+                }
             }
         })
         .map_err(|e| e.to_string())?;
         self.midi_conn = Some(conn);
         self.midi_port = Some(port);
+        Ok(())
+    }
+
+    /// Send the sequencer's hits to MIDI output `port` (channel 10, GM notes). None disconnects.
+    pub fn connect_midi_out(&mut self, port: Option<usize>) -> Result<(), String> {
+        // the old sender is dropped here, on the UI thread
+        drop(self.shared.midi_out.lock().unwrap_or_else(|e| e.into_inner()).take());
+        self.midi_out_worker = None;
+        self.midi_out_port = None;
+        let Some(port) = port else { return Ok(()) };
+        let frames = self.shared.frames.load(Ordering::Relaxed);
+        let clock = Clock::new(self.sample_rate, frames, Instant::now()).map_err(|e| e.to_string())?;
+        let (worker, sender) =
+            midi_out::connect(midi_out::Destination::Port(port), 1024, clock).map_err(|e| e.to_string())?;
+        *self.shared.midi_out.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
+        self.midi_out_worker = Some(worker);
+        self.midi_out_port = Some(port);
         Ok(())
     }
 
@@ -240,5 +289,47 @@ impl Audio {
 impl Drop for Audio {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Turns MIDI clock (24 pulses per quarter note) into tempo and transport.
+#[derive(Default)]
+struct ClockFollower {
+    last_us: Option<u64>,
+    /// Recent pulse intervals in µs.
+    intervals: [f64; 24],
+    n: usize,
+}
+
+impl ClockFollower {
+    fn feed(&mut self, byte: u8, stamp_us: u64, params: &Params) {
+        match byte {
+            0xFA | 0xFB => {
+                // start / continue: restart from the top
+                let _ = params.play.set(0.0);
+                let _ = params.play.set(1.0);
+                self.last_us = None;
+            }
+            0xFC => {
+                let _ = params.play.set(0.0);
+            }
+            _ => {
+                if let Some(last) = self.last_us {
+                    let d = stamp_us.saturating_sub(last) as f64;
+                    if d > 0.0 && d < 200_000.0 {
+                        self.intervals[self.n % 24] = d;
+                        self.n += 1;
+                        if self.n >= 24 {
+                            let avg = self.intervals.iter().sum::<f64>() / 24.0;
+                            let bpm = (60_000_000.0 / (avg * 24.0)) as f32;
+                            if (bpm - params.bpm.get()).abs() > 0.05 && (20.0..=400.0).contains(&bpm) {
+                                let _ = params.bpm.set((bpm * 10.0).round() / 10.0);
+                            }
+                        }
+                    }
+                }
+                self.last_us = Some(stamp_us);
+                    }
+        }
     }
 }

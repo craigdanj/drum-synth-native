@@ -22,7 +22,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn from(v: &VoiceParams) -> Self {
+    pub fn from(v: &LayerParams) -> Self {
         Self {
             model: idx(&v.model).min(MODELS.len() - 1),
             tune: v.tune.get(),
@@ -39,7 +39,7 @@ impl Settings {
 
 /// Topology-preserving state-variable filter (Zavalishin), returns (lp, bp, hp).
 #[derive(Clone, Copy, Default)]
-struct Svf {
+pub(crate) struct Svf {
     ic1: f32,
     ic2: f32,
     a1: f32,
@@ -49,7 +49,7 @@ struct Svf {
 }
 
 impl Svf {
-    fn set(&mut self, fc: f32, q: f32, sr: f32) {
+    pub(crate) fn set(&mut self, fc: f32, q: f32, sr: f32) {
         let g = (PI * fc.clamp(10.0, sr * 0.45) / sr).tan();
         self.k = 1.0 / q.max(0.05);
         self.a1 = 1.0 / (1.0 + g * (g + self.k));
@@ -57,7 +57,7 @@ impl Svf {
         self.a3 = g * self.a2;
     }
     #[inline]
-    fn tick(&mut self, x: f32) -> (f32, f32, f32) {
+    pub(crate) fn tick(&mut self, x: f32) -> (f32, f32, f32) {
         let v3 = x - self.ic2;
         let v1 = self.a1 * self.ic1 + self.a2 * v3;
         let v2 = self.ic2 + self.a2 * self.ic1 + self.a3 * v3;
@@ -75,13 +75,13 @@ impl Svf {
 
 /// Coefficient for an exponential decay that falls 60 dB in `secs`.
 #[inline]
-fn coef(secs: f32, sr: f32) -> f32 {
+pub(crate) fn coef(secs: f32, sr: f32) -> f32 {
     (-6.907_755 / (secs.max(1e-4) * sr)).exp()
 }
 
 /// Map 0..1 onto `lo..hi` exponentially.
 #[inline]
-fn expmap(x: f32, lo: f32, hi: f32) -> f32 {
+pub(crate) fn expmap(x: f32, lo: f32, hi: f32) -> f32 {
     lo * (hi / lo).powf(x.clamp(0.0, 1.0))
 }
 
@@ -279,17 +279,19 @@ impl DrumVoice {
 
     /// Next mono sample (already scaled by velocity).
     #[inline]
-    pub fn tick(&mut self) -> f32 {
+    /// `pm` multiplies every oscillator frequency (pitch envelope, locks).
+    pub fn tick(&mut self, pm: f32) -> f32 {
         if !self.active {
             return 0.0;
         }
         let sr = self.sr;
+        let f0 = self.f0 * pm;
         let s = self.s;
         // 0.3 ms attack ramp so nothing starts with a step
         let ramp = (self.t as f32 / (0.0003 * sr)).min(1.0);
         let x = match s.model {
             M_KICK => {
-                let f = self.f0 * 2f32.powf(s.p1 * 48.0 * self.pitch / 12.0);
+                let f = f0 * 2f32.powf(s.p1 * 48.0 * self.pitch / 12.0);
                 self.ph[0] = (self.ph[0] + f / sr).fract();
                 let sine = (TAU * self.ph[0]).sin();
                 let k = 1.0 + s.tone * 5.0;
@@ -304,7 +306,7 @@ impl DrumVoice {
                 (body * 0.95 + nz) * self.amp + click
             }
             M_SNARE => {
-                let f = self.f0 * 2f32.powf(s.p1 * 24.0 * self.pitch / 12.0);
+                let f = f0 * 2f32.powf(s.p1 * 24.0 * self.pitch / 12.0);
                 self.ph[0] = (self.ph[0] + f / sr).fract();
                 self.ph[1] = (self.ph[1] + f * 1.62 / sr).fract();
                 let body = (0.65 * (TAU * self.ph[0]).sin() + 0.35 * (TAU * self.ph[1]).sin()) * self.body;
@@ -339,7 +341,7 @@ impl DrumVoice {
                 let mut m = 0.0;
                 for (i, r) in METAL.iter().enumerate() {
                     let ratio = 1.0 + (r - 1.0) * spread;
-                    self.ph[i] = (self.ph[i] + self.f0 * ratio / sr).fract();
+                    self.ph[i] = (self.ph[i] + f0 * ratio / sr).fract();
                     m += if self.ph[i] < 0.5 { 1.0 } else { -1.0 };
                 }
                 let n = self.noise();
@@ -351,7 +353,7 @@ impl DrumVoice {
                 (out * 3.8 + stick) * self.amp
             }
             M_TOM => {
-                let f = self.f0 * 2f32.powf(s.p1 * 24.0 * self.pitch / 12.0);
+                let f = f0 * 2f32.powf(s.p1 * 24.0 * self.pitch / 12.0);
                 self.ph[0] = (self.ph[0] + f / sr).fract();
                 let sine = (TAU * self.ph[0]).sin();
                 let k = 1.0 + s.tone * 4.0;
@@ -366,8 +368,8 @@ impl DrumVoice {
             }
             M_BELL => {
                 let ratio = 1.2 + s.p1 * 0.8;
-                self.ph[0] = (self.ph[0] + self.f0 / sr).fract();
-                self.ph[1] = (self.ph[1] + self.f0 * ratio / sr).fract();
+                self.ph[0] = (self.ph[0] + f0 / sr).fract();
+                self.ph[1] = (self.ph[1] + f0 * ratio / sr).fract();
                 let sq = |p: f32| if p < 0.5 { 1.0 } else { -1.0 };
                 let n = self.noise();
                 let src = (sq(self.ph[0]) + sq(self.ph[1])) * 0.5 * (1.0 - s.noise * 0.7) + n * s.noise * 0.7;
@@ -379,8 +381,8 @@ impl DrumVoice {
                 bp * 3.6 * env + stick
             }
             M_RIM => {
-                self.ph[0] = (self.ph[0] + self.f0 / sr).fract();
-                self.ph[1] = (self.ph[1] + self.f0 * 0.28 / sr).fract();
+                self.ph[0] = (self.ph[0] + f0 / sr).fract();
+                self.ph[1] = (self.ph[1] + f0 * 0.28 / sr).fract();
                 let n = self.noise();
                 let exc = if self.t < (0.0008 * sr) as u32 { 1.0 } else { 0.0 } + n * s.noise * 0.3;
                 let ring = self.f1.tick(exc).1 * (0.65 + s.p1 * 0.2);
@@ -392,7 +394,7 @@ impl DrumVoice {
             }
             _ => {
                 // FM: sine carrier, sine modulator, decaying index, pitch sweep
-                let f = self.f0 * 2f32.powf(s.snap * 36.0 * self.pitch / 12.0);
+                let f = f0 * 2f32.powf(s.snap * 36.0 * self.pitch / 12.0);
                 let ratio = expmap(s.p2, 0.5, 8.0);
                 self.ph[1] = (self.ph[1] + f * ratio / sr).fract();
                 let index = s.p1 * 10.0 * self.body;
@@ -440,7 +442,7 @@ pub fn render_hit(s: Settings, velocity: f32, sr: f32, max_secs: f32) -> Vec<f32
     let max = (max_secs * sr) as usize;
     let mut out = Vec::with_capacity((sr * 0.5) as usize);
     while v.active && out.len() < max {
-        out.push(v.tick());
+        out.push(v.tick(1.0));
     }
     // short fade so a truncated tail never clicks
     let n = out.len().min(64);
@@ -488,12 +490,12 @@ mod tests {
         s.decay = 4.0;
         v.trigger(s, 1.0, 48_000.0);
         for _ in 0..100 {
-            v.tick();
+            v.tick(1.0);
         }
         v.release_fast();
         let mut n = 0;
         while v.active && n < 48_000 {
-            v.tick();
+            v.tick(1.0);
             n += 1;
         }
         assert!(n < 2_400, "fade took {n} samples");

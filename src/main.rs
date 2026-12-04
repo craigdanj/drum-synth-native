@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let params = Arc::new(params::Params::new()?);
     if let Some(path) = arg("--render") {
-        // drumforge --render loop.wav [--kit "Tight House"] [--bars 4]
+        // drumforge --render loop.wav|song.mid [--kit "Tight House"] [--bars 4] [--song]
         let all = kits::factory();
         let name = arg("--kit");
         let kit = match &name {
@@ -34,8 +34,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let shared = drumforge::dsp::shared::Shared::default();
         kits::apply(&params, &shared, kit);
+        if args.iter().any(|a| a == "--song") {
+            let _ = params.song.set(1.0);
+        }
         let bars = arg("--bars").and_then(|b| b.parse().ok()).unwrap_or(4);
-        let audio = render::render_loop(&params, &kit.pattern, bars)?;
+        if path.ends_with(".mid") {
+            std::fs::write(&path, render::midi_file(&params, &shared, bars))?;
+            println!("Wrote MIDI for {:?} to {path}", kit.name);
+            return Ok(());
+        }
+        let audio = render::render_loop(&params, &shared, bars, None, 2.0)?;
         render::write_wav(std::path::Path::new(&path), 2, &audio)?;
         let peak = audio.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         println!(
@@ -55,5 +63,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         kit: arg("--kit"),
         play: args.iter().any(|a| a == "--play"),
         pad: arg("--pad").and_then(|s| s.parse().ok()),
+        view: arg("--view"),
     })
 }

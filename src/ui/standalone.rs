@@ -18,6 +18,8 @@ pub struct Options {
     pub play: bool,
     /// Select this pad (1–8) at start-up.
     pub pad: Option<usize>,
+    /// Start on a page / editor tab (screenshots): mixer, layer-b, env, filter, inserts, chance, ratchet, locks.
+    pub view: Option<String>,
 }
 
 struct Window {
@@ -36,7 +38,19 @@ pub fn run(o: Options) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let mut app = App::new(o.params, shared, audio, o.kit.as_deref());
+    // reconnect the MIDI ports used last time (unless --midi chose one)
+    if o.midi.is_none() {
+        if let Some(i) = app.settings_midi_in() {
+            let _ = app.audio.connect_midi(Some(i));
+        }
+    }
+    if let Some(i) = app.settings_midi_out() {
+        let _ = app.audio.connect_midi_out(Some(i));
+    }
     app.message = message;
+    if let Some(v) = &o.view {
+        app.set_view(v);
+    }
     if let Some(p) = o.pad {
         app.selected = p.clamp(1, crate::params::PADS) - 1;
     }

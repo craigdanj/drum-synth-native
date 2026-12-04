@@ -1,7 +1,9 @@
-//! Audio graph: `Kit (pads + sequencer + reverb send) → Drive → Compressor → Master`.
+//! Audio graph: `Kit (pads + sequencer + sends) → Drive → Compressor → Master`.
 //! The bus effects are Soniclaw `AutomatedEffect`s sharing the app's parameters.
 
+pub mod delay;
 pub mod kit;
+pub mod pad;
 pub mod shared;
 pub mod voice;
 

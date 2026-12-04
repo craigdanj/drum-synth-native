@@ -1,29 +1,67 @@
 # Drumforge
 
-An eight-voice **synthesized drum machine** for the desktop. Every sound is generated from oscillators, noise and filters (no samples). Audio runs on **Soniclaw**, the interface is built with **crug**.
+An eight-pad **synthesized drum machine and groovebox** for the desktop. Audio runs on **Soniclaw** and the interface is built with **crug**. Every sound is generated from oscillators, noise and filters, and you can add your own samples underneath.
 
-![Drumforge](docs/drumforge.png)
+![Pattern page](docs/drumforge.png)
 
-## Features
+## Sound design
 
-- **8 pads, 8 synthesis models.** Each pad can be any of KICK, SNARE, CLAP, HAT, TOM, BELL, RIM or FM. They share eight macro knobs (Tune, Decay, two model-specific macros, Tone, Noise, Snap, Drive), and the captions change with the model. For example, a KICK shows *Sweep / Sweep time / Shape / Noise / Click* and an FM pad shows *Index / Ratio / Index decay / Noise / Sweep*.
-- **16-step sequencer** clocked on the audio thread (sample-accurate) with per-step velocity, swing and tempo. Click a step to toggle it, drag to paint, and scroll over a lit step to change its velocity.
-- **Per-pad mixer**: level, pan, reverb send, mute and solo. **Choke groups** let an open hat be cut off by a closed hat.
-- **Bus effects**: drive and compressor (Soniclaw `AutomatedEffect`s) and an FDN reverb on a send.
-- **One-shot export.** Save the selected hit, or all eight, as 48 kHz WAV files normalised to -0.3 dBFS. You can also **export a 4-bar loop** of the pattern through the full mix.
-- **Kits.** 8 factory kits: Analog Classic, Tight House, Lo-Fi Dusty, Trap Boom, Industrial, Electro Zap, Minimal Clicks and Init. You can save your own kits to `~/.drumforge/kits/*.json`.
-- **Waveform view** of the current hit, re-rendered as you turn the knobs. Click it to audition.
-- **MIDI input** using the General MIDI drum map, on any channel:
+Each pad is built from up to three sources and then shaped by a processing chain.
 
-  | Pad | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
-  |---|---|---|---|---|---|---|---|---|
-  | Note | 36 | 38 | 39 | 42 | 46 | 45 | 50 | 56 |
+- **Two synthesis layers (A and B).** Each layer can be any of KICK, SNARE, CLAP, HAT, TOM, BELL, RIM or FM. Each has eight macro knobs whose captions change with the model, plus its own level. Layer B starts silent; raise its level to stack, say, a clap on a snare or a click on an 808.
+- **Sample layer.** Load a WAV file onto a pad. It plays underneath the synth layers and goes through the same envelopes and inserts. Its tune knob and pitch locks transpose it.
+- **Envelopes.** An **amp envelope** (attack, decay, sustain, release) shapes the whole pad, and a **pitch envelope** sweeps all the layers by up to ±48 semitones. You edit both by dragging the curves.
+- **Filter.** High-pass and low-pass with resonance. Drag either side of the curve.
+- **Crush.** Bit depth and sample-rate reduction.
+- **Velocity → tone.** Harder hits get brighter, not just louder.
+- **Inserts.** Each pad has a three-band EQ (drag the points), a transient shaper (attack and sustain) and distortion (soft, hard or fold).
+- **Sound tools.** RANDOMISE rolls a new sound for the model. VARY nudges every knob a little. EXPORT WAV saves the hit as a one-shot.
+- **Sound library.** SAVE SOUND stores a pad's sound in `~/.drumforge/sounds/`. LIBRARY lets you browse your sounds plus all 56 factory pad sounds and load any of them onto any pad.
 
-- **Keys**: `1`–`8` hit the pads and `Space` plays or stops.
+## Sequencing
+
+- **Four patterns (A–D)**, each 1–32 steps long, with a page switch for steps 17–32. A pattern you pick while playing takes over at the end of the bar.
+- **Song mode.** Patterns play in a chain of up to 16 entries. Click a slot to change its pattern and right-click to remove it.
+- **Copy and paste** whole patterns or single tracks.
+- **Per-track length.** Each track can have its own length, which gives you polyrhythms (try a 12-step hat against a 16-step kick).
+- **Step length.** Choose 1/16, 1/16T, 1/8 or 1/32. Swing works at every step length.
+- **Edit modes** on the grid:
+  - **VELOCITY.** Click toggles a step, dragging paints steps, and scrolling sets velocity. A dot marks a step that has extra settings.
+  - **CHANCE.** Click to cycle 75/50/25 %, FILL and !FILL; scroll to fine-tune the percentage. FILL steps play only while FILL is held, and !FILL steps play only when it isn't.
+  - **RATCHET.** 1–4 hits per step.
+  - **PITCH / DECAY / CUTOFF / LEVEL.** Per-step locks: scroll over a step to lock a value on it, and click to clear the lock.
+- **Live record.** Arm REC, play pads (on screen, keys 1–8 or MIDI) while the sequencer runs, and the hits are quantised into the pattern. The R chips choose which pads record.
+
+## Mixer and effects
+
+- **Channel strips** for each pad: level (up to +6 dB), pan, mute, solo, record arm, send A and send B, and stereo meters.
+- **Send A: reverb** (FDN).
+- **Send B: delay.** It is synced to the tempo (1/32 to 1/4 dotted) and has feedback, a tone filter and ping-pong.
+- **Sidechain.** Pick a source pad (usually the kick), and the pads marked "ducked" dip on each of its hits. You set the amount and release, and a meter shows the gain reduction.
+- **Bus.** Drive and compressor, then the master level.
+
+## Workflow
+
+- **Undo and redo** for everything (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z): knobs, steps, live recording, kit loads.
+- **Kit morph.** Pick another kit and slide between the two. Every sound, mixer and effect setting blends; switches flip at the halfway point. Patterns stay as they are.
+- **Kits.** 8 factory kits come with patterns A/B and a chain. Saved kits keep the patterns, the chain and the paths of loaded samples (`~/.drumforge/kits/`). Kits from the first version still load.
+- **MIDI.**
+  - **Input.** The pads answer the General MIDI drum notes 36 38 39 42 46 45 50 56 on any channel.
+  - **MIDI learn.** Right-click any knob, choose *MIDI learn* and move a control on your device. Mappings are saved.
+  - **Clock sync.** Optionally follow incoming MIDI clock for tempo, start and stop.
+  - **Output.** The sequencer's hits are sent on channel 10, so Drumforge can drive other gear.
+- **Export** (EXPORT button):
+  - a loop through the full mix, as a stereo WAV
+  - **stems**, one WAV per pad
+  - a **MIDI file** (GM drums, with ratchets and swing)
+  - all eight hits as one-shots
+  
+  Exports cover the current pattern, or the chain in song mode.
+- **Keys:** `1`–`8` pads · `Space` play/stop · `R` record · hold `F` fill · `Tab` switches between the pattern and mixer pages.
+
+![Mixer page](docs/mixer.png)
 
 ## Layout
-
-This project sits next to its dependencies:
 
 ```
 projects/
@@ -41,27 +79,32 @@ cargo run --release
 cargo run --release -- --kit "Tight House" --play   # start with a kit, playing
 cargo run --release -- --list-devices               # audio outputs and MIDI ports
 cargo run --release -- --device 1 --midi 0          # pick them by index
-cargo run --release -- --render loop.wav --kit "Trap Boom" --bars 4   # offline, no audio device
+cargo run --release -- --render loop.wav --kit "Trap Boom" --bars 4 --song   # offline, no audio device
+cargo run --release -- --render beat.mid --kit "Trap Boom" --bars 4         # MIDI file
 cargo test --release
 ```
 
 If no audio output can be opened, the app runs in **preview mode**. The engine keeps running, so the playhead, pad lights and meters still work, but you won't hear anything.
 
-Other flags: `--no-audio`, `--pad N` (select a pad at start-up), and `--screenshot out.ppm` (save one frame and quit).
+Other flags: `--no-audio`, `--pad N`, `--view mixer|layer-b|env|filter|sample|inserts|chance|ratchet|locks`, and `--screenshot out.ppm`.
 
 ## Code map
 
 | File | What |
 |---|---|
-| `src/dsp/voice.rs` | The drum voice: all eight models, TPT state-variable filters, envelopes, drive. Allocation-free |
-| `src/dsp/kit.rs` | Pads (two voices each, for click-free re-triggers), sequencer clock, choke, mixer, reverb send |
+| `src/dsp/voice.rs` | One synthesis layer: the eight models, state-variable filters, envelopes and drive |
+| `src/dsp/pad.rs` | A pad: two layers, the sample, amp and pitch envelopes and per-step locks, then the insert chain (filter, crush, distortion, EQ, transient shaper) |
+| `src/dsp/kit.rs` | Audio thread: the sequencer (patterns, chain, conditions, ratchets, locks, live record), choke, sidechain, mixer, sends, MIDI out, MIDI learn |
+| `src/dsp/delay.rs` | Tempo-synced ping-pong delay |
+| `src/dsp/shared.rs` | Lock-free patterns (packed 64-bit steps), the chain, telemetry, sample slots and CC mappings |
 | `src/dsp/mod.rs` | Engine graph: `Kit → Drive → Compressor → Master` |
-| `src/dsp/shared.rs` | Lock-free pattern, playhead, pad levels and peaks shared between the UI and the audio thread |
-| `src/params.rs` | Every control as a Soniclaw `Parameter`. Model list and per-model knob captions |
-| `src/kits.rs` | Factory kits, plus saving and loading kits as JSON |
-| `src/render.rs` | Offline rendering of hits and loops to WAV |
-| `src/audio.rs` | Device output, MIDI input, preview-mode fallback |
-| `src/ui/` | The crug interface |
+| `src/params.rs` | Every control as a Soniclaw `Parameter` |
+| `src/kits.rs` | Kits, the sound library, factory content and loading of version-1 kits |
+| `src/render.rs` | Offline hits, loops and stems to WAV, and patterns to MIDI files |
+| `src/audio.rs` | Device output, MIDI in (with clock), MIDI out, preview fallback |
+| `src/ui/` | The crug interface: `voice.rs`, `seq.rs`, `mixer.rs`, `controls.rs` (MIDI-learnable knobs) and `settings.rs` |
+
+The audio thread never allocates, locks or frees. Samples swap through a `try_lock`, and replaced samples are kept alive on the UI side so a hit that is still playing never frees memory.
 
 ### Adding a model
 
@@ -69,4 +112,4 @@ Other flags: `--no-audio`, `--pad N` (select a pad at start-up), and `--screensh
 2. Add a `match` arm in `DrumVoice::trigger` (filter set-up and envelope times) and in `DrumVoice::tick` (the per-sample sound).
 3. Add the envelopes that keep it alive to the `tail` match at the end of `tick`.
 
-The `every_model_sounds_ends_and_stays_bounded` test then checks that the new model makes a sound, stops, and stays within a sane level.
+The `every_model_sounds_ends_and_stays_bounded` test checks that the new model makes a sound, stops, and stays within a sane level.
